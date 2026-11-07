@@ -499,6 +499,18 @@ func TestOSCRingStripper_AndConflictingHeaders(t *testing.T) {
 		t.Fatalf("unexpected OSC stripped output %q, want %q", combined, "before\nafter\nend")
 	}
 
+	// Verify terminal capability and color query sequences (DA1, DECRQM, DSR, OSC 10/11;?, DCS queries)
+	// are stripped from RingBuffer replay while non-query styling/modes/colors are preserved.
+	var qStripper oscRingStripper
+	q1 := qStripper.Filter([]byte("prompt$ \x1b[c\x1b[?2026$"))
+	q2 := qStripper.Filter([]byte("p\x1b[?2027$p\x1b]11;?\x07\x1b]11;?\x1b\\"))
+	q3 := qStripper.Filter([]byte("\x1b[6n\x1b[>0q\x1bP+q544e\x1b\\\x1b[?2026h\x1b]11;#1e1e2e\x07\x1b[32mok\x1b[0m"))
+	qCombined := string(q1) + string(q2) + string(q3)
+	wantQ := "prompt$ \x1b[?2026h\x1b]11;#1e1e2e\x07\x1b[32mok\x1b[0m"
+	if qCombined != wantQ {
+		t.Fatalf("unexpected query stripped output %q, want %q", qCombined, wantQ)
+	}
+
 	// Verify conflicting identity headers are rejected when ProxyAuthHeader is unset
 	tmp := t.TempDir()
 	passwdFile := filepath.Join(tmp, "passwd")

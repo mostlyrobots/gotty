@@ -61,60 +61,227 @@ type Session struct {
 	oscStripper     oscRingStripper
 }
 
-// oscRingStripper filters transient OSC 7777 (godl download) and OSC 52 (clipboard write)
-// sequences out of the 1MB reconnect RingBuffer so page reloads do not re-trigger downloads
-// or evict terminal scrollback history, while live attached clients still receive them.
+// oscRingStripper filters transient OSC 7777 (godl download), OSC 52 (clipboard write),
+// and terminal capability/color query sequences (DA1/DA2/DA3, DSR, DECRQM, XTVERSION,
+// DCS queries, and OSC 4/10/11/12;? color queries) out of the 1MB reconnect RingBuffer.
+// This ensures page reloads and session re-attachments do not re-trigger downloads or cause
+// xterm.js to emit delayed query responses (e.g. "62;4;9;22c2026;2$y...11;rgb:...") onto
+// the user's shell prompt, while live attached clients still receive all sequences in real time.
 type oscRingStripper struct {
-	suppressing bool
-	escInOSC    bool
-	prefix      []byte
+	state    int
+	escInSeq bool
+	seq      []byte
 }
+
+const (
+	stripStateNormal = iota
+	stripStateEsc
+	stripStateOSC
+	stripStateOSCSuppress
+	stripStateCSI
+	stripStateDCS
+)
 
 var (
 	osc7777Prefix = []byte("\x1b]7777;")
 	osc52Prefix   = []byte("\x1b]52;")
 )
 
+func isCSIQuery(seq []byte) bool {
+	// seq starts with "\x1b[" and ends with the CSI final byte (0x40..0x7E)
+	if len(seq) < 3 {
+		return false
+	}
+	final := seq[len(seq)-1]
+	body := seq[2 : len(seq)-1]
+
+	switch final {
+	case 'c':
+		// DA1 (\x1b[c, \x1b[0c), DA2 (\x1b[>c, \x1b[>0c), DA3 (\x1b[=c, \x1b[=0c)
+		return true
+	case 'n':
+		// DSR / CPR (\x1b[5n, \x1b[6n, \x1b[?6n, \x1b[?15n, etc.)
+		return true
+	case 'p':
+		// DECRQM (\x1b[?2026$p, \x1b[4$p, etc.) ends with "$p"
+		return len(body) >= 1 && body[len(body)-1] == '$'
+	case 'q':
+		// XTVERSION (\x1b[>q, \x1b[>0q) or DECSCL/etc. Only strip '>' queries.
+		return len(body) >= 1 && body[0] == '>'
+	case 'u':
+		// Kitty keyboard protocol query (\x1b[?u)
+		return bytes.Equal(body, []byte("?"))
+	case 'm':
+		// XTQMODKEYS (\x1b[?4m)
+		return len(body) >= 1 && body[0] == '?'
+	case 'S':
+		// XTSMGRAPHICS Sixel/ReGIS geometry query (\x1b[?2;1;0S)
+		return len(body) >= 1 && body[0] == '?'
+	case 't':
+		// XTWINOPS window report queries (\x1b[14t, \x1b[16t, \x1b[18t, etc.)
+		if len(body) == 2 && body[0] == '1' && (body[1] == '1' || body[1] == '3' || body[1] == '4' || body[1] == '5' || body[1] == '6' || body[1] == '8' || body[1] == '9') {
+			return true
+		}
+	}
+	return false
+}
+
+func isOSCQuery(seq []byte) bool {
+	// seq starts with "\x1b]" and includes the terminator (\x07 or \x1b\\)
+	payload := seq[2:]
+	if len(payload) > 0 && payload[len(payload)-1] == 0x07 {
+		payload = payload[:len(payload)-1]
+	} else if len(payload) >= 2 && payload[len(payload)-2] == 0x1b && payload[len(payload)-1] == '\\' {
+		payload = payload[:len(payload)-2]
+	}
+	// Strip any OSC inquiry containing ";?" (e.g. \x1b]10;?\x07, \x1b]11;?\x1b\\, \x1b]4;0;?\x07)
+	return bytes.HasSuffix(payload, []byte(";?")) || bytes.Contains(payload, []byte(";?;"))
+}
+
+func isDCSQuery(seq []byte) bool {
+	// seq starts with "\x1bP" and ends with ST (\x1b\\) or BEL (\x07)
+	// Strip DECRQSS (\x1bP$q...\x1b\\) and XTGETTCAP (\x1bP+q...\x1b\\)
+	return bytes.HasPrefix(seq, []byte("\x1bP$q")) || bytes.HasPrefix(seq, []byte("\x1bP+q"))
+}
+
 func (o *oscRingStripper) Filter(chunk []byte) []byte {
 	var out []byte
 	for _, b := range chunk {
-		if o.suppressing {
-			if o.escInOSC {
-				o.escInOSC = false
+		switch o.state {
+		case stripStateNormal:
+			if b == 0x1b {
+				o.seq = append(o.seq[:0], b)
+				o.state = stripStateEsc
+			} else {
+				out = append(out, b)
+			}
+
+		case stripStateEsc:
+			o.seq = append(o.seq, b)
+			switch b {
+			case ']':
+				o.state = stripStateOSC
+				o.escInSeq = false
+			case '[':
+				o.state = stripStateCSI
+			case 'P':
+				o.state = stripStateDCS
+				o.escInSeq = false
+			case 0x1b:
+				// Consecutive ESC: flush previous ESC and stay in stripStateEsc
+				out = append(out, 0x1b)
+				o.seq = append(o.seq[:0], 0x1b)
+			default:
+				out = append(out, o.seq...)
+				o.seq = o.seq[:0]
+				o.state = stripStateNormal
+			}
+
+		case stripStateCSI:
+			if b == 0x1b {
+				// Interrupted CSI sequence: flush accumulated bytes and restart at ESC
+				out = append(out, o.seq...)
+				o.seq = append(o.seq[:0], 0x1b)
+				o.state = stripStateEsc
+				continue
+			}
+			o.seq = append(o.seq, b)
+			if b >= 0x40 && b <= 0x7e {
+				if !isCSIQuery(o.seq) {
+					out = append(out, o.seq...)
+				}
+				o.seq = o.seq[:0]
+				o.state = stripStateNormal
+			} else if len(o.seq) > 64 {
+				out = append(out, o.seq...)
+				o.seq = o.seq[:0]
+				o.state = stripStateNormal
+			}
+
+		case stripStateOSC:
+			o.seq = append(o.seq, b)
+			if bytes.Equal(o.seq, osc7777Prefix) || bytes.Equal(o.seq, osc52Prefix) {
+				o.seq = o.seq[:0]
+				o.state = stripStateOSCSuppress
+				o.escInSeq = false
+				continue
+			}
+			if o.escInSeq {
+				o.escInSeq = false
 				if b == '\\' {
-					o.suppressing = false
+					if !isOSCQuery(o.seq) {
+						out = append(out, o.seq...)
+					}
+					o.seq = o.seq[:0]
+					o.state = stripStateNormal
+					continue
 				} else if b == 0x1b {
-					o.escInOSC = true
+					o.escInSeq = true
+				}
+			} else if b == 0x07 {
+				if !isOSCQuery(o.seq) {
+					out = append(out, o.seq...)
+				}
+				o.seq = o.seq[:0]
+				o.state = stripStateNormal
+				continue
+			} else if b == 0x1b {
+				o.escInSeq = true
+			}
+			if len(o.seq) > 256 {
+				// Long non-52/7777 OSC (e.g. window title or hyperlink): flush and pass through rest
+				out = append(out, o.seq...)
+				o.seq = o.seq[:0]
+				o.state = stripStateNormal
+			}
+
+		case stripStateOSCSuppress:
+			if o.escInSeq {
+				o.escInSeq = false
+				if b == '\\' {
+					o.state = stripStateNormal
+				} else if b == 0x1b {
+					o.escInSeq = true
 				}
 				continue
 			}
-			if b == 0x07 { // BEL terminates OSC
-				o.suppressing = false
+			if b == 0x07 {
+				o.state = stripStateNormal
 			} else if b == 0x1b {
-				o.escInOSC = true
+				o.escInSeq = true
 			}
-			continue
-		}
 
-		if len(o.prefix) > 0 || b == 0x1b {
-			o.prefix = append(o.prefix, b)
-			if bytes.Equal(o.prefix, osc7777Prefix) || bytes.Equal(o.prefix, osc52Prefix) {
-				o.prefix = o.prefix[:0]
-				o.suppressing = true
-				o.escInOSC = false
+		case stripStateDCS:
+			o.seq = append(o.seq, b)
+			if o.escInSeq {
+				o.escInSeq = false
+				if b == '\\' {
+					if !isDCSQuery(o.seq) {
+						out = append(out, o.seq...)
+					}
+					o.seq = o.seq[:0]
+					o.state = stripStateNormal
+					continue
+				} else if b == 0x1b {
+					o.escInSeq = true
+				}
+			} else if b == 0x07 {
+				if !isDCSQuery(o.seq) {
+					out = append(out, o.seq...)
+				}
+				o.seq = o.seq[:0]
+				o.state = stripStateNormal
 				continue
+			} else if b == 0x1b {
+				o.escInSeq = true
 			}
-			if bytes.HasPrefix(osc7777Prefix, o.prefix) || bytes.HasPrefix(osc52Prefix, o.prefix) {
-				// Still matching prefix across chunk boundary
-				continue
+			if len(o.seq) > 256 && !isDCSQuery(o.seq) {
+				// Non-query DCS (e.g. Sixel image data \x1bPq...): flush and pass through rest
+				out = append(out, o.seq...)
+				o.seq = o.seq[:0]
+				o.state = stripStateNormal
 			}
-			// Not a matching OSC 7777/52 prefix: flush accumulated prefix bytes
-			out = append(out, o.prefix...)
-			o.prefix = o.prefix[:0]
-			continue
 		}
-
-		out = append(out, b)
 	}
 	return out
 }
