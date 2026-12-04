@@ -1,8 +1,9 @@
 # Configuration & Customization
 
-GoTTY uses two configuration files:
+GoTTY uses three configuration layers:
 1. **Per-User Preferences (`~/.gotty/config.yaml`)**: Updated from the in-app **Settings** drawer (`PUT /api/user/config`) and stored in each user's home directory.
 2. **Server Configuration (`~/.gotty`)**: Optional HCL file loaded by the `gotty` server process at startup (override path with `--config`).
+3. **Declarative Container Plugins (`plugins/*/plugin.yaml`)**: Loaded at startup from `--plugins-dir` (`./plugins` or `/usr/local/share/gotty/plugins`) to define container environments, resource limits, devices, and mounts without rebuilding GoTTY.
 
 ---
 
@@ -44,10 +45,10 @@ keybindings:
 - `scrollback_lines`: Number of lines retained in the client-side xterm.js scrollback buffer (default `10000`).
 
 #### `session`
-- `reap_timeout`: How long a detached session (with zero connected browser tabs) remains running on the server before being terminated:
+- `reap_timeout`: How long a detached session tab (with zero connected browser clients) remains open on the server before its PTY is closed:
   - `never` (default — runs until explicitly closed or server restart)
   - `1h`, `2h`, `8h`, `24h` (or any valid Go duration string such as `30m`)
-- `default_mode`: Default execution mode when clicking the `+` new-tab button (`sandbox` or `host`). Note that `host` only takes effect if the user belongs to a permitted host group (`wheel`, `sudo`, `gotty-host`).
+- `default_mode`: Default execution mode when clicking the `+` new-tab button (any enabled plugin `id` such as `sandbox` or `kdeneon`, or `host`). Note that `host` only takes effect if the user belongs to a permitted host group (`wheel`, `sudo`, `gotty-host`); otherwise it falls back to the first enabled plugin.
 
 #### `keybindings`
 - `copy_on_select`: When `true`, selecting text in the terminal copies it to the clipboard and shows a `Copied` indicator.
@@ -59,7 +60,35 @@ keybindings:
 
 ---
 
-## 2. Renaming Terminal Tabs
+## 2. Declarative Container Plugins (`plugin.yaml`)
+
+Each subdirectory under `--plugins-dir` containing a `plugin.yaml` file registers a singleton container environment in the UI dropdown and `/api/containers`:
+
+```yaml
+id: "sandbox"
+name: "Sandbox Shell"
+description: "Lightweight Ubuntu CLI container"
+icon: "box"                  # "box" | "monitor" | "terminal"
+order: 10
+enabled: true
+image: "gotty-sandbox:latest"
+shell: "/bin/bash"
+resources:
+  memory: "2g"
+  cpus: "2"
+  pids_limit: 512
+  shm_size: "256m"
+devices: []
+mounts:
+  - "/usr/local/bin/godl:/usr/local/bin/godl:ro"
+env: {}
+```
+
+Host paths listed in `devices` and `mounts` are checked at container start and skipped gracefully if absent on the host.
+
+---
+
+## 3. Renaming Terminal Tabs
 
 New tabs default to the title `Terminal` (or `Session N`). Tabs can be renamed in three ways:
 1. **Double-click** the tab title in the top bar, type a new name, and press `Enter`.
@@ -71,7 +100,7 @@ New tabs default to the title `Terminal` (or `Session N`). Tabs can be renamed i
 
 ---
 
-## 3. Server Configuration File (`~/.gotty`)
+## 4. Server Configuration File (`~/.gotty`)
 
 Server-wide flags can be placed in `~/.gotty` (HCL format) instead of passing them on the command line:
 
@@ -83,7 +112,8 @@ enable_proxy_auth = true
 proxy_auth_header = "X-Forwarded-User"
 host_groups = "wheel,sudo,gotty-host"
 container_runtime = "podman"
-container_image = "gotty-sandbox:latest"
+plugins_dir = "/usr/local/share/gotty/plugins"
+enabled_plugins = ""
 default_mode = "sandbox"
 confirm_close = true
 mobile_keys = true

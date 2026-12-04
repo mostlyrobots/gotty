@@ -6,13 +6,18 @@
   import SettingsDrawer from "./components/SettingsDrawer.svelte";
   import {
     DEFAULT_USER_CONFIG,
+    FALLBACK_CONTAINER_PLUGINS,
     createSession,
     deleteSession,
+    fetchContainers,
     fetchSessions,
     fetchUserConfig,
     renameSession,
+    restartContainer,
     saveUserConfig,
+    stopContainer,
     uploadFileToSession,
+    type ContainerPluginStatus,
     type SessionTab,
     type UserConfig,
   } from "./api";
@@ -22,6 +27,8 @@
 
   let tabs = $state<SessionTab[]>([]);
   let activeTabId = $state<string>("");
+  let plugins = $state<ContainerPluginStatus[]>(structuredClone(FALLBACK_CONTAINER_PLUGINS));
+  let isHostAccess = $state<boolean>(true);
   let userConfig = $state<UserConfig>(structuredClone(DEFAULT_USER_CONFIG));
   let settingsOpen = $state(false);
   let toasts = $state<ToastMessage[]>([]);
@@ -39,12 +46,30 @@
     toasts = toasts.filter((t) => t.id !== id);
   }
 
+  async function refreshContainers(): Promise<boolean> {
+    try {
+      const res = await fetchContainers();
+      isHostAccess = res.is_host_access;
+      plugins =
+        res.plugins.length > 0 ? res.plugins : structuredClone(FALLBACK_CONTAINER_PLUGINS);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async function initSessionWorkspace() {
     try {
       const cfg = await fetchUserConfig();
       userConfig = cfg;
     } catch {
       // Keep default config
+    }
+
+    const containersLoaded = await refreshContainers();
+    if (!containersLoaded) {
+      plugins = structuredClone(FALLBACK_CONTAINER_PLUGINS);
+      isHostAccess = true;
     }
 
     try {
@@ -56,6 +81,9 @@
         const created = await createSession("Session 1");
         tabs = [{ ...created, connected: true }];
         activeTabId = created.id;
+        if (containersLoaded) {
+          void refreshContainers();
+        }
       }
     } catch {
       // Fallback for standalone local mode without X-Forwarded-User header
@@ -69,6 +97,7 @@
       const created = await createSession(`Session ${tabs.length + 1}`, mode);
       tabs.push({ ...created, connected: true });
       activeTabId = created.id;
+      void refreshContainers();
     } catch {
       const fallbackId = `local-${Date.now()}`;
       tabs.push({
@@ -82,7 +111,7 @@
   }
 
   async function handleCloseTab(id: string) {
-    if (! id.startsWith("local-") && id !== "default") {
+    if (!id.startsWith("local-") && id !== "default") {
       try {
         await deleteSession(id);
       } catch {
@@ -96,6 +125,53 @@
     } else if (activeTabId === id) {
       const nextIdx = Math.max(0, idx - 1);
       activeTabId = tabs[nextIdx].id;
+    }
+  }
+
+  async function handleStopContainer(pluginId: string) {
+    const pluginName = plugins.find((p) => p.id === pluginId)?.name || pluginId;
+    try {
+      await stopContainer(pluginId);
+    } catch (err: any) {
+      addToast(`Failed to stop ${pluginName}: ${err?.message || "Unknown error"}`, "error");
+      return;
+    }
+
+    tabs = tabs.filter((t) => t.mode !== pluginId);
+    if (tabs.length === 0) {
+      activeTabId = "";
+    } else if (!tabs.some((t) => t.id === activeTabId)) {
+      activeTabId = tabs[tabs.length - 1].id;
+    }
+
+    const p = plugins.find((x) => x.id === pluginId);
+    if (p) {
+      p.running = false;
+    }
+    await refreshContainers();
+    addToast(`Stopped ${pluginName}`, "success");
+  }
+
+  async function handleRestartContainer(pluginId: string) {
+    const pluginName = plugins.find((p) => p.id === pluginId)?.name || pluginId;
+    try {
+      const created = await restartContainer(pluginId);
+      const nextTab: SessionTab = {
+        ...created,
+        mode: created.mode || pluginId,
+        connected: true,
+      };
+      tabs = [...tabs.filter((t) => t.mode !== pluginId), nextTab];
+      activeTabId = nextTab.id;
+
+      const p = plugins.find((x) => x.id === pluginId);
+      if (p) {
+        p.running = true;
+      }
+      await refreshContainers();
+      addToast(`Restarted ${pluginName}`, "success");
+    } catch (err: any) {
+      addToast(`Failed to restart ${pluginName}: ${err?.message || "Unknown error"}`, "error");
     }
   }
 
@@ -222,11 +298,16 @@
   <TopBar
     {tabs}
     {activeTabId}
+    {plugins}
+    {isHostAccess}
     defaultMode={userConfig.session.default_mode}
     onSelect={handleSelectTab}
     onClose={handleCloseTab}
     onRename={handleRenameTab}
     onNewTab={handleNewTab}
+    onRefreshContainers={refreshContainers}
+    onStopContainer={handleStopContainer}
+    onRestartContainer={handleRestartContainer}
     onToggleSettings={() => (settingsOpen = !settingsOpen)}
     onUploadClick={triggerUploadPicker}
   />
@@ -240,11 +321,14 @@
     onOsc7777={handleDownload}
     onToast={addToast}
     onStatusChange={handleStatusChange}
+    onNewTab={handleNewTab}
   />
 
   <SettingsDrawer
     open={settingsOpen}
     config={userConfig}
+    {plugins}
+    {isHostAccess}
     onClose={() => (settingsOpen = false)}
     onSave={handleSaveConfig}
   />

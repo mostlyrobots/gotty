@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -30,9 +31,21 @@ var IdentityHeaders = []string{
 	"X-Forwarded-Preferred-Username",
 }
 
+func isLoopbackRemoteAddr(remoteAddr string) bool {
+	if remoteAddr == "" {
+		return true
+	}
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
+	}
+	return isLoopbackHost(host)
+}
+
 // resolveRequestUser extracts the identity from proxy headers (when EnableProxyAuth is active)
 // or falls back to DefaultUser. If multiple proxy identity headers are present with conflicting
 // non-empty values, it rejects the request to prevent header-priority smuggling.
+// When EnableProxyAuth is active, DefaultUser fallback is restricted to loopback clients only.
 func (server *Server) resolveRequestUser(r *http.Request) (string, string) {
 	if server.options.EnableProxyAuth {
 		if customHeader := strings.TrimSpace(server.options.ProxyAuthHeader); customHeader != "" {
@@ -60,7 +73,10 @@ func (server *Server) resolveRequestUser(r *http.Request) (string, string) {
 		}
 	}
 	if server.options.DefaultUser != "" {
-		return server.options.DefaultUser, "default-user"
+		if !server.options.EnableProxyAuth || isLoopbackRemoteAddr(r.RemoteAddr) {
+			return server.options.DefaultUser, "default-user"
+		}
+		log.Printf("auth: rejecting default-user fallback for non-loopback request from %s while proxy-auth is enabled", r.RemoteAddr)
 	}
 	return "", ""
 }
@@ -99,6 +115,7 @@ func (server *Server) hasProxyIdentity(r *http.Request) bool {
 // isControlPlanePath returns true if urlPath targets a GoTTY control-plane endpoint.
 func isControlPlanePath(urlPath string) bool {
 	return strings.Contains(urlPath, "/api/sessions") ||
+		strings.Contains(urlPath, "/api/containers") ||
 		strings.Contains(urlPath, "/api/user/config") ||
 		strings.Contains(urlPath, "/api/preview") ||
 		strings.HasSuffix(urlPath, "/ws") ||
@@ -200,6 +217,7 @@ func (server *Server) handleAPISessions(w http.ResponseWriter, r *http.Request) 
 			mode = server.options.DefaultMode
 		}
 
+		server.sessionManager.SetPluginRegistry(server.PluginRegistry())
 		sess, err := server.sessionManager.CreateSession(user, req.Name, mode, cfg.ReapDuration())
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -469,5 +487,126 @@ func (server *Server) handleAPIUserConfig(w http.ResponseWriter, r *http.Request
 
 	default:
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+// handleAPIContainers handles GET /api/containers.
+func (server *Server) handleAPIContainers(w http.ResponseWriter, r *http.Request) {
+	user := server.authenticateRequest(w, r)
+	if user == nil {
+		return
+	}
+	if r.Method != http.MethodGet {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	var plugins []PluginContainerStatus
+	if server.containerManager != nil {
+		plugins = server.containerManager.ListUserContainers(user)
+	} else {
+		for _, p := range server.PluginRegistry().List() {
+			plugins = append(plugins, PluginContainerStatus{
+				ID:          p.ID,
+				Name:        p.Name,
+				Description: p.Description,
+				Icon:        p.Icon,
+				Running:     false,
+			})
+		}
+	}
+	if plugins == nil {
+		plugins = []PluginContainerStatus{}
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		"is_host_access": user.IsHostAccess,
+		"plugins":        plugins,
+	})
+}
+
+// handleAPIContainerByID handles POST /api/containers/:id/stop and POST /api/containers/:id/restart.
+func (server *Server) handleAPIContainerByID(w http.ResponseWriter, r *http.Request, basePrefix string) {
+	user := server.authenticateRequest(w, r)
+	if user == nil {
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	rel := strings.TrimPrefix(r.URL.Path, basePrefix)
+	rel = strings.Trim(rel, "/")
+	parts := strings.Split(rel, "/")
+	if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" {
+		http.Error(w, "Invalid container endpoint path", http.StatusBadRequest)
+		return
+	}
+
+	pluginID := strings.ToLower(strings.TrimSpace(parts[0]))
+	action := strings.ToLower(strings.TrimSpace(parts[1]))
+	if action != "stop" && action != "restart" {
+		http.Error(w, "Unsupported container action", http.StatusNotFound)
+		return
+	}
+
+	if _, ok := server.PluginRegistry().Get(pluginID); !ok {
+		http.Error(w, "Container plugin not found: "+pluginID, http.StatusNotFound)
+		return
+	}
+
+	switch action {
+	case "stop":
+		closed := server.sessionManager.TerminateSessionsByMode(user.Username, pluginID)
+		if server.containerManager != nil {
+			if err := server.containerManager.StopUserContainer(user, pluginID); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+		}
+		closed += server.sessionManager.TerminateSessionsByMode(user.Username, pluginID)
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"status":          "stopped",
+			"closed_sessions": closed,
+		})
+
+	case "restart":
+		_ = server.sessionManager.TerminateSessionsByMode(user.Username, pluginID)
+		if server.containerManager != nil {
+			if err := server.containerManager.StopUserContainer(user, pluginID); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+		}
+		_ = server.sessionManager.TerminateSessionsByMode(user.Username, pluginID)
+
+		cfg, err := userconfig.Load(user.HomeDir)
+		if err != nil {
+			cfg = userconfig.Default()
+		}
+
+		server.sessionManager.SetPluginRegistry(server.PluginRegistry())
+		sess, err := server.sessionManager.CreateSession(user, "", pluginID, cfg.ReapDuration())
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+
+		resp := map[string]interface{}{
+			"session_id":     sess.ID,
+			"id":             sess.ID,
+			"name":           sess.Name,
+			"username":       sess.Username,
+			"mode":           sess.Mode,
+			"is_host_access": sess.IsHostAccess,
+			"created_at":     sess.CreatedAt,
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(resp)
 	}
 }

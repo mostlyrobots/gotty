@@ -9,7 +9,7 @@ Usage: gotty [options] <command> [<arguments...>]
 > [!NOTE]
 > In normal operation behind a reverse proxy such as [Nginx Proxy Manager](https://nginxproxymanager.com/), bind `--address` to `127.0.0.1` and enable `--proxy-auth` and `--permit-write`.
 
-### Session, Auth & Container Options
+### Session, Auth & Container Plugin Options
 
 | Flag | Env Var | HCL Key (`~/.gotty`) | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
@@ -19,9 +19,11 @@ Usage: gotty [options] <command> [<arguments...>]
 | `--passwd-file value` | `$GOTTY_PASSWD_FILE` | `passwd_file` | `"/etc/passwd"` | Path to `passwd` file used for username and GECOS email lookup |
 | `--group-file value` | `$GOTTY_GROUP_FILE` | `group_file` | `"/etc/group"` | Path to `group` file used for privilege resolution |
 | `--host-groups value` | `$GOTTY_HOST_GROUPS` | `host_groups` | `"wheel,sudo,gotty-host"` | Comma-separated Linux groups permitted to open `host` shell sessions |
-| `--container-runtime value` | `$GOTTY_CONTAINER_RUNTIME` | `container_runtime` | `""` (auto) | Container runtime for `sandbox` sessions (`docker` or `podman`) |
-| `--container-image value` | `$GOTTY_CONTAINER_IMAGE` | `container_image` | `"gotty-sandbox:latest"` | Container image used for `sandbox` sessions |
-| `--default-mode value` | `$GOTTY_DEFAULT_MODE` | `default_mode` | `"sandbox"` | Default session mode (`sandbox` or `host`) |
+| `--plugins-dir value` | `$GOTTY_PLUGINS_DIR` | `plugins_dir` | `""` (auto) | Directory (or comma-separated directories) scanned at startup for `*/plugin.yaml` (auto-checks `./plugins`, then `/usr/local/share/gotty/plugins`) |
+| `--enabled-plugins value` | `$GOTTY_ENABLED_PLUGINS` | `enabled_plugins` | `""` | Optional comma-separated allowlist of plugin IDs to enable (empty enables all plugins with `enabled: true`) |
+| `--container-runtime value` | `$GOTTY_CONTAINER_RUNTIME` | `container_runtime` | `""` (auto) | Container runtime for plugin containers (`docker` or `podman`) |
+| `--container-image value` | `$GOTTY_CONTAINER_IMAGE` | `container_image` | `"gotty-sandbox:latest"` | Fallback sandbox image used only when zero `plugin.yaml` manifests are discovered on disk |
+| `--default-mode value` | `$GOTTY_DEFAULT_MODE` | `default_mode` | `"sandbox"` | Default session mode (any enabled plugin `id` such as `sandbox` or `kdeneon`, or `host`) |
 
 ### Network, TLS & Access Options
 
@@ -59,7 +61,7 @@ Usage: gotty [options] <command> [<arguments...>]
 
 ## `godl` File Download Helper
 
-`godl` is installed alongside `gotty` in `/usr/local/bin/godl`. Run it inside a GoTTY terminal session to send one or more files to your browser over OSC 7777 escape sequences:
+`godl` is installed alongside `gotty` in `/usr/local/bin/godl` (and mounted read-only into container plugins). Run it inside a GoTTY terminal session to send one or more files to your browser over OSC 7777 escape sequences:
 
 ```text
 Usage: godl <filepath> [filepath2 ...]

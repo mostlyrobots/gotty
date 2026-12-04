@@ -1,18 +1,20 @@
 <script lang="ts">
-  import { X, Shield, Box, Pencil, Copy } from "lucide-svelte";
+  import { X, Shield, Box, Monitor, Pencil, Copy } from "lucide-svelte";
   import Tooltip from "./Tooltip.svelte";
-  import type { SessionTab } from "../api";
+  import type { ContainerPluginStatus, SessionTab } from "../api";
 
   interface Props {
     tab: SessionTab;
     active: boolean;
+    plugins?: ContainerPluginStatus[];
     onSelect: (id: string) => void;
     onClose: (id: string) => void;
     onRename: (id: string, newName: string) => void;
     onNewTab?: (mode?: string) => void;
   }
 
-  let { tab, active, onSelect, onClose, onRename, onNewTab }: Props = $props();
+  let { tab, active, plugins = [], onSelect, onClose, onRename, onNewTab }: Props = $props();
+  let tabPlugin = $derived(plugins.find((p) => p.id === tab.mode));
   let editing = $state(false);
   let draftName = $state("");
   let menuOpen = $state(false);
@@ -65,12 +67,24 @@
     title={tab.connected !== false ? "Connected" : "Reconnecting"}
   ></span>
 
-  {#if tab.mode === 'host' || (tab.is_host_access && !tab.mode)}
-    <span title="Host Direct Shell" class="text-amber-400 shrink-0">
+  {#if tab.mode === "host" || (tab.is_host_access && !tab.mode)}
+    <span title="Host Direct Shell" data-testid="tab-icon-host" class="text-amber-400 shrink-0">
       <Shield class="w-3.5 h-3.5" />
     </span>
+  {:else if tabPlugin?.icon === "monitor" || tab.mode === "kdeneon"}
+    <span
+      title={tabPlugin?.name || "KDE Neon Desktop"}
+      data-testid="tab-icon-monitor"
+      class="text-sky-400 shrink-0"
+    >
+      <Monitor class="w-3.5 h-3.5" />
+    </span>
   {:else}
-    <span title="Sandboxed Container" class="text-emerald-400 shrink-0 opacity-75">
+    <span
+      title={tabPlugin?.name || "Sandboxed Container"}
+      data-testid="tab-icon-box"
+      class="text-emerald-400 shrink-0 opacity-75"
+    >
       <Box class="w-3.5 h-3.5" />
     </span>
   {/if}

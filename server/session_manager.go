@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -55,6 +56,7 @@ type Session struct {
 	ReapTimer       *time.Timer                      `json:"-"`
 	ReapDuration    time.Duration                    `json:"-"`
 	CreatedAt       time.Time                        `json:"created_at"`
+	LastActiveAt    time.Time                        `json:"last_active_at"`
 	LastDetachedAt  time.Time                        `json:"last_detached_at"`
 	closed          bool
 	onReap          func(SessionID)
@@ -68,9 +70,181 @@ type Session struct {
 // xterm.js to emit delayed query responses (e.g. "62;4;9;22c2026;2$y...11;rgb:...") onto
 // the user's shell prompt, while live attached clients still receive all sequences in real time.
 type oscRingStripper struct {
-	state    int
-	escInSeq bool
-	seq      []byte
+	state          int
+	escInSeq       bool
+	seq            []byte
+	altScreen      bool
+	appCursorKeys  bool
+	cursorHidden   bool
+	bracketedPaste bool
+	focusEvents    bool
+	mouseMode      int
+	mouseSGR       bool
+}
+
+func (o *oscRingStripper) resetModes(includeAltScreen bool) {
+	if includeAltScreen {
+		o.altScreen = false
+	}
+	o.appCursorKeys = false
+	o.cursorHidden = false
+	o.bracketedPaste = false
+	o.focusEvents = false
+	o.mouseMode = 0
+	o.mouseSGR = false
+}
+
+func (o *oscRingStripper) trackCSI(seq []byte) {
+	if bytes.Equal(seq, []byte("\x1b[!p")) {
+		o.resetModes(false)
+		return
+	}
+	if len(seq) < 4 || seq[2] != '?' {
+		return
+	}
+	final := seq[len(seq)-1]
+	if final != 'h' && final != 'l' {
+		return
+	}
+	set := final == 'h'
+	params := seq[3 : len(seq)-1]
+	for _, b := range params {
+		if (b < '0' || b > '9') && b != ';' {
+			return
+		}
+	}
+	num := 0
+	hasDigit := false
+	applyMode := func(mode int) {
+		switch mode {
+		case 47, 1047, 1049:
+			o.altScreen = set
+		case 1:
+			o.appCursorKeys = set
+		case 25:
+			o.cursorHidden = !set
+		case 1000, 1002, 1003:
+			if set {
+				o.mouseMode = mode
+			} else if o.mouseMode == mode {
+				o.mouseMode = 0
+			}
+		case 1004:
+			o.focusEvents = set
+		case 1006:
+			o.mouseSGR = set
+		case 2004:
+			o.bracketedPaste = set
+		}
+	}
+	for _, b := range params {
+		if b == ';' {
+			if hasDigit {
+				applyMode(num)
+				num = 0
+				hasDigit = false
+			}
+			continue
+		}
+		num = num*10 + int(b-'0')
+		hasDigit = true
+	}
+	if hasDigit {
+		applyMode(num)
+	}
+}
+
+func (o *oscRingStripper) hasActiveModes() bool {
+	return o.altScreen || o.appCursorKeys || o.cursorHidden || o.bracketedPaste || o.focusEvents || o.mouseMode != 0 || o.mouseSGR
+}
+
+func (o *oscRingStripper) writeActiveNonAltModes(buf *bytes.Buffer) {
+	if o.appCursorKeys {
+		buf.WriteString("\x1b[?1h")
+	}
+	if o.cursorHidden {
+		buf.WriteString("\x1b[?25l")
+	}
+	if o.mouseMode != 0 {
+		fmt.Fprintf(buf, "\x1b[?%dh", o.mouseMode)
+	}
+	if o.mouseSGR {
+		buf.WriteString("\x1b[?1006h")
+	}
+	if o.focusEvents {
+		buf.WriteString("\x1b[?1004h")
+	}
+	if o.bracketedPaste {
+		buf.WriteString("\x1b[?2004h")
+	}
+}
+
+// firstAltScreenToggle returns 'h' or 'l' for the earliest alt-screen CSI (?47/?1047/?1049)
+// in buf (or 'h' if a full reset \x1bc precedes any toggle), or 0 if none exists.
+func firstAltScreenToggle(buf []byte) byte {
+	for i := 0; i+1 < len(buf); i++ {
+		if buf[i] != 0x1b {
+			continue
+		}
+		if buf[i+1] == 'c' {
+			return 'h'
+		}
+		if i+3 >= len(buf) || buf[i+1] != '[' || buf[i+2] != '?' {
+			continue
+		}
+		j := i + 3
+		for j < len(buf) && j-(i+3) < 32 && ((buf[j] >= '0' && buf[j] <= '9') || buf[j] == ';') {
+			j++
+		}
+		if j >= len(buf) || (buf[j] != 'h' && buf[j] != 'l') {
+			continue
+		}
+		num := 0
+		hasDigit := false
+		for k := i + 3; k <= j; k++ {
+			if k == j || buf[k] == ';' {
+				if hasDigit && (num == 47 || num == 1047 || num == 1049) {
+					return buf[j]
+				}
+				num = 0
+				hasDigit = false
+				continue
+			}
+			num = num*10 + int(buf[k]-'0')
+			hasDigit = true
+		}
+		i = j
+	}
+	return 0
+}
+
+// trimWrappedReplay drops leading UTF-8 continuation bytes and orphaned CSI tails (e.g. ";5;109m")
+// left behind at index 0 when the circular buffer overwrites older bytes.
+func trimWrappedReplay(replay []byte) []byte {
+	i := 0
+	for i < len(replay) && i < 4 && (replay[i]&0xc0) == 0x80 {
+		i++
+	}
+	replay = replay[i:]
+
+	j := 0
+	hasSemi := false
+	startsPriv := len(replay) > 0 && (replay[0] == '?' || replay[0] == '>')
+	for j < len(replay) && j < 32 {
+		b := replay[j]
+		if (b >= '0' && b <= '9') || b == ';' || b == '?' || b == '>' {
+			if b == ';' {
+				hasSemi = true
+			}
+			j++
+			continue
+		}
+		break
+	}
+	if j > 0 && j < len(replay) && (hasSemi || startsPriv) && replay[j] >= 0x40 && replay[j] <= 0x7e {
+		replay = replay[j+1:]
+	}
+	return replay
 }
 
 const (
@@ -172,6 +346,9 @@ func (o *oscRingStripper) Filter(chunk []byte) []byte {
 				out = append(out, 0x1b)
 				o.seq = append(o.seq[:0], 0x1b)
 			default:
+				if b == 'c' {
+					o.resetModes(true)
+				}
 				out = append(out, o.seq...)
 				o.seq = o.seq[:0]
 				o.state = stripStateNormal
@@ -188,6 +365,7 @@ func (o *oscRingStripper) Filter(chunk []byte) []byte {
 			o.seq = append(o.seq, b)
 			if b >= 0x40 && b <= 0x7e {
 				if !isCSIQuery(o.seq) {
+					o.trackCSI(o.seq)
 					out = append(out, o.seq...)
 				}
 				o.seq = o.seq[:0]
@@ -294,16 +472,74 @@ type SessionManager struct {
 	mu             sync.RWMutex
 	sessions       map[SessionID]*Session
 	spawner        SessionSpawner
+	registry       *PluginRegistry
 	ringBufferSize int
 }
 
-// NewSessionManager creates a new SessionManager.
+// NewSessionManager creates a new SessionManager with the default fallback plugin registry.
 func NewSessionManager(spawner SessionSpawner) *SessionManager {
+	return NewSessionManagerWithRegistry(spawner, nil)
+}
+
+// NewSessionManagerWithRegistry creates a new SessionManager bound to the given PluginRegistry.
+func NewSessionManagerWithRegistry(spawner SessionSpawner, registry *PluginRegistry) *SessionManager {
+	if registry == nil {
+		registry = NewPluginRegistryFromSlice(nil, "")
+	}
 	return &SessionManager{
 		sessions:       make(map[SessionID]*Session),
 		spawner:        spawner,
+		registry:       registry,
 		ringBufferSize: DefaultRingBufferSize,
 	}
+}
+
+// SetPluginRegistry updates the PluginRegistry used to validate session modes.
+func (sm *SessionManager) SetPluginRegistry(registry *PluginRegistry) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	if registry == nil {
+		registry = NewPluginRegistryFromSlice(nil, "")
+	}
+	sm.registry = registry
+}
+
+func (sm *SessionManager) getRegistry() *PluginRegistry {
+	sm.mu.RLock()
+	reg := sm.registry
+	sm.mu.RUnlock()
+	if reg == nil {
+		return NewPluginRegistryFromSlice(nil, "")
+	}
+	return reg
+}
+
+func normalizeSessionMode(user *auth.UserIdentity, mode string, reg *PluginRegistry) string {
+	if reg == nil {
+		reg = NewPluginRegistryFromSlice(nil, "")
+	}
+	defaultID := reg.DefaultPlugin().ID
+
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	if mode == "privileged" || mode == "privileged_container" {
+		if user != nil && user.IsHostAccess {
+			return "host"
+		}
+		return defaultID
+	}
+	if mode == "host" {
+		if user != nil && user.IsHostAccess {
+			return "host"
+		}
+		return defaultID
+	}
+	if mode == "" {
+		return defaultID
+	}
+	if p, ok := reg.Get(mode); ok {
+		return p.ID
+	}
+	return defaultID
 }
 
 // generateUUIDv4 returns a random RFC 4122 UUID v4 string.
@@ -327,25 +563,7 @@ func (sm *SessionManager) CreateSession(user *auth.UserIdentity, name string, mo
 		return nil, errors.New("session_manager: user identity is required")
 	}
 
-	mode = strings.ToLower(strings.TrimSpace(mode))
-	if mode == "" {
-		if user.IsHostAccess {
-			mode = "host"
-		} else {
-			mode = "sandbox"
-		}
-	}
-	// Normalize any privileged requests: privileged container mode is removed
-	if mode == "privileged" || mode == "privileged_container" {
-		if user.IsHostAccess {
-			mode = "host"
-		} else {
-			mode = "sandbox"
-		}
-	}
-	if !user.IsHostAccess && mode == "host" {
-		mode = "sandbox"
-	}
+	mode = normalizeSessionMode(user, mode, sm.getRegistry())
 
 	existingSessions := sm.ListSessions(user.Username)
 	if len(existingSessions) >= MaxSessionsPerUser {
@@ -363,6 +581,12 @@ func (sm *SessionManager) CreateSession(user *auth.UserIdentity, name string, mo
 		name = fmt.Sprintf("Session %d", count)
 	}
 
+	var containerID string
+	if mode != "host" {
+		containerID = ContainerName(mode, user.Username)
+	}
+	now := time.Now()
+
 	sess := &Session{
 		ID:              id,
 		Name:            name,
@@ -372,13 +596,14 @@ func (sm *SessionManager) CreateSession(user *auth.UserIdentity, name string, mo
 		GID:             user.GID,
 		HomeDir:         user.HomeDir,
 		IsHostAccess:    user.IsHostAccess,
-		ContainerID:     fmt.Sprintf("gotty-%s-%s", user.Username, id),
+		ContainerID:     containerID,
 		PTYMaster:       slave,
 		RingBuffer:      NewCircularBuffer(sm.ringBufferSize),
 		AttachedClients: make(map[*sessionClientSlave]struct{}),
 		ReapDuration:    reapDuration,
-		CreatedAt:       time.Now(),
-		LastDetachedAt:  time.Now(),
+		CreatedAt:       now,
+		LastActiveAt:    now,
+		LastDetachedAt:  now,
 		onReap: func(sid SessionID) {
 			sm.mu.Lock()
 			delete(sm.sessions, sid)
@@ -480,6 +705,32 @@ func (sm *SessionManager) DeleteSession(id SessionID, username string) error {
 	return nil
 }
 
+// TerminateSessionsByMode closes all active sessions owned by username matching mode
+// and returns the number of terminated sessions.
+func (sm *SessionManager) TerminateSessionsByMode(username string, mode string) int {
+	targetMode := strings.ToLower(strings.TrimSpace(mode))
+	if targetMode == "" {
+		return 0
+	}
+
+	sm.mu.RLock()
+	var matching []*Session
+	for _, s := range sm.sessions {
+		if (username == "" || s.Username == username) && strings.EqualFold(s.Mode, targetMode) {
+			matching = append(matching, s)
+		}
+	}
+	sm.mu.RUnlock()
+
+	closedCount := 0
+	for _, s := range matching {
+		if s.terminateOnce() {
+			closedCount++
+		}
+	}
+	return closedCount
+}
+
 // CloseAll terminates all active sessions managed by the SessionManager during server shutdown.
 func (sm *SessionManager) CloseAll() {
 	sm.mu.RLock()
@@ -494,21 +745,67 @@ func (sm *SessionManager) CloseAll() {
 	}
 }
 
-// ResolveSandboxContainerPID finds an active sandboxed container session for username
+type sessionCandidate struct {
+	session      *Session
+	lastActiveAt time.Time
+	createdAt    time.Time
+}
+
+// ResolveSandboxContainerPID finds the most-recently-active sandboxed container session for username
 // and returns its container PID on the host (if any) and whether the user has an active container session.
 func (sm *SessionManager) ResolveSandboxContainerPID(username string) (int, bool) {
+	return sm.ResolveSandboxContainerPIDForSession(username, "")
+}
+
+// ResolveSandboxContainerPIDForSession resolves the container PID for preferredSessionID (if non-empty
+// and owned by username), falling back to the user's most-recently-created or most-recently-attached
+// active container session.
+func (sm *SessionManager) ResolveSandboxContainerPIDForSession(username string, preferredSessionID SessionID) (int, bool) {
 	sm.mu.RLock()
-	var candidates []*Session
+	candidates := make([]sessionCandidate, 0, len(sm.sessions))
 	for _, s := range sm.sessions {
-		if username == "" || s.Username == username {
-			candidates = append(candidates, s)
+		if username != "" && s.Username != username {
+			continue
 		}
+		s.WSMutex.RLock()
+		closed := s.closed
+		lastActive := s.LastActiveAt
+		created := s.CreatedAt
+		s.WSMutex.RUnlock()
+		if closed {
+			continue
+		}
+		if lastActive.IsZero() {
+			lastActive = created
+		}
+		candidates = append(candidates, sessionCandidate{
+			session:      s,
+			lastActiveAt: lastActive,
+			createdAt:    created,
+		})
 	}
 	sm.mu.RUnlock()
 
+	sort.Slice(candidates, func(i, j int) bool {
+		if preferredSessionID != "" {
+			iPref := candidates[i].session.ID == preferredSessionID
+			jPref := candidates[j].session.ID == preferredSessionID
+			if iPref != jPref {
+				return iPref
+			}
+		}
+		if !candidates[i].lastActiveAt.Equal(candidates[j].lastActiveAt) {
+			return candidates[i].lastActiveAt.After(candidates[j].lastActiveAt)
+		}
+		if !candidates[i].createdAt.Equal(candidates[j].createdAt) {
+			return candidates[i].createdAt.After(candidates[j].createdAt)
+		}
+		return candidates[i].session.ID > candidates[j].session.ID
+	})
+
 	hasContainer := false
-	for _, s := range candidates {
-		if resolver, ok := s.PTYMaster.(ContainerPIDResolver); ok && resolver.IsSandboxedContainer() {
+	for _, c := range candidates {
+		if resolver, ok := c.session.PTYMaster.(ContainerPIDResolver); ok && resolver.IsSandboxedContainer() {
 			hasContainer = true
 			if pid, err := resolver.ResolveContainerPID(); err == nil && pid > 0 {
 				return pid, true
@@ -542,15 +839,25 @@ func (s *Session) Attach() Slave {
 		s.ReapTimer = nil
 	}
 
-	// Seed client buffer with RingBuffer replay snapshot while holding WSMutex
-	replay := s.RingBuffer.Bytes()
-	if len(replay) > 0 {
+	// Seed client buffer with RingBuffer replay snapshot while holding WSMutex,
+	// restoring evicted terminal modes (e.g. ?1049h alt-screen) when the ring wrapped.
+	replay, wrapped := s.RingBuffer.BytesAndWrapped()
+	if wrapped && len(replay) > 0 {
+		replay = trimWrappedReplay(replay)
+	}
+	if len(replay) > 0 || s.oscStripper.hasActiveModes() {
+		firstAlt := firstAltScreenToggle(replay)
+		if firstAlt == 'l' || (firstAlt == 0 && s.oscStripper.altScreen) {
+			client.buf.WriteString("\x1b[?1049h")
+		}
 		client.buf.Write(replay)
+		s.oscStripper.writeActiveNonAltModes(&client.buf)
 	}
 
 	if s.closed {
 		client.closed = true
 	} else {
+		s.LastActiveAt = time.Now()
 		s.AttachedClients[client] = struct{}{}
 	}
 
@@ -585,12 +892,16 @@ func (s *Session) armReapTimerLocked() {
 	})
 }
 
-// Terminate closes the underlying PTY/Container, disconnects all attached clients, and removes the session.
+// Terminate closes the underlying PTY/ContainerSlave, disconnects all attached clients, and removes the session.
 func (s *Session) Terminate() {
+	_ = s.terminateOnce()
+}
+
+func (s *Session) terminateOnce() bool {
 	s.WSMutex.Lock()
 	if s.closed {
 		s.WSMutex.Unlock()
-		return
+		return false
 	}
 	s.closed = true
 	if s.ReapTimer != nil {
@@ -616,6 +927,7 @@ func (s *Session) Terminate() {
 	if s.onReap != nil {
 		s.onReap(s.ID)
 	}
+	return true
 }
 
 func (s *Session) readLoop() {

@@ -12,7 +12,7 @@ In a standard deployment, GoTTY listens only on `127.0.0.1:8080` (or an internal
 
 ```bash
 gotty --address 127.0.0.1 --port 8080 --permit-write --proxy-auth \
-  --container-runtime podman --container-image gotty-sandbox:latest /bin/bash
+  --container-runtime podman --plugins-dir /usr/local/share/gotty/plugins /bin/bash
 ```
 
 ### Configuring [Nginx Proxy Manager](https://nginxproxymanager.com/)
@@ -75,8 +75,8 @@ After resolving the user in `/etc/passwd`, GoTTY checks `/etc/group` ([`pkg/auth
 
 | Group Membership | `is_host_access` | Allowed Session Modes | Web Preview Scope |
 | :--- | :---: | :--- | :--- |
-| Member of `wheel`, `sudo`, or `gotty-host` (or `UID 0`) | `true` | `sandbox` and `host` | `localhost` and local private network interfaces |
-| All other Linux users | `false` | `sandbox` only | `localhost` (`127.0.0.1`) only |
+| Member of `wheel`, `sudo`, or `gotty-host` (or `UID 0`) | `true` | Enabled container plugins (`sandbox`, `kdeneon`, ...) and `host` | `localhost` and local private network interfaces |
+| All other Linux users | `false` | Enabled container plugins (`sandbox`, `kdeneon`, ...) only | `localhost` (`127.0.0.1`) only |
 
 You can customize which groups grant host access using `--host-groups` (or `host_groups` in `~/.gotty`).
 
@@ -90,9 +90,11 @@ sudo usermod -aG gotty-host devuser
 
 ## 4. Security Controls in the Server
 
+- **Daemon-Owned Plugin Manifests**: Declarative `plugin.yaml` manifests (which control container images, bind mounts, devices, and resource limits) are loaded strictly from the daemon/root-owned `--plugins-dir` at startup—never from user-writable `$HOME`.
+- **Capability-Dropped Singleton Containers**: Plugin containers run with dangerous Linux capabilities dropped (`MKNOD`, `SYS_ADMIN`, `SYS_MODULE`, `SYS_PTRACE`, `SYS_RAWIO`, `NET_ADMIN`, `MAC_ADMIN`, `MAC_OVERRIDE`), explicit memory/CPU/PID limits, and isolated `--tmpfs /tmp`.
 - **Proxy Header Isolation**: Proxy identity headers are only read when `--proxy-auth` is enabled.
-- **WebSocket Session Ownership**: When `--proxy-auth` is enabled, `/ws` connections must pass a `session_id` belonging to the authenticated user.
-- **Same-Origin Check**: WebSocket upgrades (`/ws`) and state-changing REST requests (`POST`, `PUT`, `PATCH`, `DELETE`) validate that any `Origin` header matches `Host` / `X-Forwarded-Host` (or `--ws-origin`).
-- **Confined File Uploads**: `POST /api/sessions/:id/upload` validates symlink targets with `filepath.EvalSymlinks` to keep sandboxed uploads inside the user's home directory, writes files through Go's root-scoped `os.OpenRoot` API with `O_NOFOLLOW`, and `chown`s files to the user's UID/GID.
-- **Preview SSRF & Privilege Restrictions**: The `/preview/` reverse proxy blocks public internet IPs and link-local cloud metadata (`169.254.169.254`), and restricts sandboxed users (`!is_host_access`) to loopback addresses.
+- **WebSocket & Container Ownership**: `/ws` connections and `/api/containers/:id/{stop,restart}` actions are strictly scoped to the authenticated user's own sessions and `gotty-<id>-<user>` containers.
+- **Same-Origin & Preview Control-Plane Isolation**: WebSocket upgrades (`/ws`) and state-changing REST requests validate `Origin` against `Host` / `X-Forwarded-Host` (or `--ws-origin`), and `/api/sessions`, `/api/containers`, and `/api/user` are blocked from proxied `/preview/` referers.
+- **Confined File Uploads**: `POST /api/sessions/:id/upload` validates symlink targets with `filepath.EvalSymlinks` to keep container uploads inside the user's home directory, writes files through Go's root-scoped `os.OpenRoot` API with `O_NOFOLLOW`, and `chown`s files to the user's UID/GID.
+- **Preview SSRF & Privilege Restrictions**: The `/preview/` reverse proxy blocks public internet IPs and link-local cloud metadata (`169.254.169.254`), and restricts container-only users (`!is_host_access`) to loopback addresses.
 - **Constant-Time Basic Auth**: If standalone Basic Auth (`-c user:pass`) is used, credentials are verified with `subtle.ConstantTimeCompare`.

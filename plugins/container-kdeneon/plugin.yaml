@@ -1,0 +1,21 @@
+# plugins/container-kdeneon/plugin.yaml
+id: "kdeneon"
+name: "KDE Neon Desktop"
+description: "Plasma 6 Wayland + Webshine Gateway"
+icon: "monitor"
+order: 20
+enabled: true
+image: "gotty-kdeneon:latest"
+shell: "/bin/bash"
+resources:
+  memory: "8g"
+  cpus: "4"
+  pids_limit: 4096
+  shm_size: "2g"
+devices:
+  - "/dev/dri"
+mounts:
+  - "/usr/local/bin/godl:/usr/local/bin/godl:ro"
+env:
+  XDG_SESSION_TYPE: "wayland"
+  XDG_CURRENT_DESKTOP: "KDE"

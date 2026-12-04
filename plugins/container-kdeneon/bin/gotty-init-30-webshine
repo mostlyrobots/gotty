@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# SysV Stage 30: Start Webshine Host Agent inside the KDE Plasma Wayland session
+set -u
+
+if [ -r /tmp/gotty-session.env ]; then
+    # shellcheck disable=SC1091
+    . /tmp/gotty-session.env
+fi
+
+UID_NUM="$(id -u)"
+USER_NAME="${USER:-${GOTTY_USER:-$(id -un 2>/dev/null || echo user)}}"
+export USER="${USER_NAME}"
+HOME_DIR="${HOME:-/home/${USER_NAME}}"
+AGENT_CONF="${HOME_DIR}/.config/webshine/agent.conf"
+RESTORE_TOKEN_FILE="${HOME_DIR}/.config/webshine/portal_restore_token"
+
+# Load persisted XDG portal restore_token if present and not already set in env
+if [ -z "${WEBSHINE_PORTAL_RESTORE_TOKEN:-}" ] && [ -r "${RESTORE_TOKEN_FILE}" ]; then
+    _restore_token="$(tr -d '\r\n ' < "${RESTORE_TOKEN_FILE}" 2>/dev/null || true)"
+    if [ -n "${_restore_token}" ]; then
+        export WEBSHINE_PORTAL_RESTORE_TOKEN="${_restore_token}"
+    fi
+    unset _restore_token
+fi
+
+# Read optional gateway_url from ~/.config/webshine/agent.conf when WEBSHINE_GATEWAY_URL is unset
+CONF_GATEWAY_URL=""
+EXTRA_CONF_ARG=()
+if [ -r "${AGENT_CONF}" ]; then
+    EXTRA_CONF_ARG=(--config="${AGENT_CONF}")
+    CONF_GATEWAY_URL="$(awk -F= '/^[[:space:]]*gateway_url[[:space:]]*=/ {
+        val = substr($0, index($0, "=") + 1)
+        sub(/^[[:space:]]+/, "", val)
+        sub(/[[:space:]]+$/, "", val)
+        gsub(/^["'\'']|["'\'']$/, "", val)
+        print val
+        exit
+    }' "${AGENT_CONF}" 2>/dev/null || true)"
+fi
+
+GATEWAY_URL="${WEBSHINE_GATEWAY_URL:-${CONF_GATEWAY_URL:-wss://10.88.0.1:4444/agent/register}}"
+
+if [ -x /usr/local/bin/webshine_host_agent ] && ! pgrep -u "${UID_NUM}" -x webshine_host_agent >/dev/null 2>&1; then
+    nohup /usr/local/bin/webshine_host_agent \
+        "${EXTRA_CONF_ARG[@]}" \
+        --daemon \
+        --host-id="${USER}" \
+        --quic-port=4443 \
+        --local-ipc-port=8081 \
+        --gateway-url="${GATEWAY_URL}" \
+        >/tmp/webshine_host_agent.log 2>&1 </dev/null 9>&- &
+fi

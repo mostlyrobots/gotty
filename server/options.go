@@ -71,8 +71,10 @@ type Options struct {
 	HostGroups       string `hcl:"host_groups" flagName:"host-groups" flagDescribe:"Comma-separated Linux groups granted host shell access" default:"wheel,sudo,gotty-host"`
 	ContainerRuntime string `hcl:"container_runtime" flagName:"container-runtime" flagDescribe:"Container runtime (docker or podman)" default:""`
 	ContainerImage   string `hcl:"container_image" flagName:"container-image" flagDescribe:"Default container image for user sessions" default:"gotty-sandbox:latest"`
+	PluginsDir       string `hcl:"plugins_dir" flagName:"plugins-dir" flagDescribe:"Directory (or comma-separated directories) containing container plugins (*/plugin.yaml)" default:""`
+	EnabledPlugins   string `hcl:"enabled_plugins" flagName:"enabled-plugins" flagDescribe:"Comma-separated list of plugin IDs to enable (empty enables all plugins with enabled: true)" default:""`
 	DefaultUser      string `hcl:"default_user" flagName:"default-user" flagDescribe:"Fallback system username if no identity header is provided by proxy" default:""`
-	DefaultMode      string `hcl:"default_mode" flagName:"default-mode" flagDescribe:"Default session execution mode: sandbox or host" default:"sandbox"`
+	DefaultMode      string `hcl:"default_mode" flagName:"default-mode" flagDescribe:"Default session execution mode: plugin id or host" default:"sandbox"`
 }
 
 // Preferences holds terminal color/font/cursor settings.

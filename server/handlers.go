@@ -244,9 +244,12 @@ func (server *Server) processWSConn(ctx context.Context, conn *websocket.Conn, h
 func (server *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	var user *auth.UserIdentity
 	if server.options.EnableProxyAuth || server.options.DefaultUser != "" {
-		user = server.authenticateRequest(w, r)
-		if user == nil {
-			return
+		defaultUserAllowed := server.options.DefaultUser != "" && (!server.options.EnableProxyAuth || isLoopbackRemoteAddr(r.RemoteAddr))
+		if server.hasProxyIdentity(r) || defaultUserAllowed || hasPreviewCookieOrReferer(r) || r.URL.Path != "/" {
+			user = server.authenticateRequest(w, r)
+			if user == nil {
+				return
+			}
 		}
 	}
 

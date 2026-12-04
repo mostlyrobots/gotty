@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# SysV Stage 10: Configure KDE headless defaults and start D-Bus & PipeWire daemons
+set -u
+
+UID_NUM="$(id -u)"
+USER_NAME="${USER:-${GOTTY_USER:-$(id -un 2>/dev/null || echo user)}}"
+HOME_DIR="${HOME:-/home/${USER_NAME}}"
+
+export XDG_RUNTIME_DIR="/tmp/xdg-runtime-${UID_NUM}"
+mkdir -p -m 0700 "${XDG_RUNTIME_DIR}"
+mkdir -p "${HOME_DIR}/.config" 2>/dev/null || true
+
+# 1. Disable Baloo file indexing (~/.config/baloofilerc) so bind-mounted $HOME is never indexed
+if command -v kwriteconfig6 >/dev/null 2>&1; then
+    kwriteconfig6 --file "${HOME_DIR}/.config/baloofilerc" --group "Basic Settings" --key "Indexing-Enabled" false 2>/dev/null || true
+elif command -v kwriteconfig5 >/dev/null 2>&1; then
+    kwriteconfig5 --file "${HOME_DIR}/.config/baloofilerc" --group "Basic Settings" --key "Indexing-Enabled" false 2>/dev/null || true
+else
+    cat <<'EOF' > "${HOME_DIR}/.config/baloofilerc"
+[Basic Settings]
+Indexing-Enabled=false
+EOF
+fi
+
+# 2. Disable KDE screen lock & resume lock (~/.config/kscreenlockerrc) for unattended headless sessions
+if command -v kwriteconfig6 >/dev/null 2>&1; then
+    kwriteconfig6 --file "${HOME_DIR}/.config/kscreenlockerrc" --group "Daemon" --key "Autolock" false 2>/dev/null || true
+    kwriteconfig6 --file "${HOME_DIR}/.config/kscreenlockerrc" --group "Daemon" --key "LockOnResume" false 2>/dev/null || true
+elif command -v kwriteconfig5 >/dev/null 2>&1; then
+    kwriteconfig5 --file "${HOME_DIR}/.config/kscreenlockerrc" --group "Daemon" --key "Autolock" false 2>/dev/null || true
+    kwriteconfig5 --file "${HOME_DIR}/.config/kscreenlockerrc" --group "Daemon" --key "LockOnResume" false 2>/dev/null || true
+else
+    cat <<'EOF' > "${HOME_DIR}/.config/kscreenlockerrc"
+[Daemon]
+Autolock=false
+LockOnResume=false
+EOF
+fi
+
+# 3. Start system D-Bus if not running (needed by KDE/portal backends)
+if [ ! -S /run/dbus/system_bus_socket ]; then
+    sudo mkdir -p /run/dbus 2>/dev/null || true
+    sudo rm -f /run/dbus/pid 2>/dev/null || true
+    sudo dbus-daemon --system --fork 2>/dev/null || true
+fi
+
+# 4. Start user session D-Bus on ${XDG_RUNTIME_DIR}/bus
+DBUS_SOCKET="${XDG_RUNTIME_DIR}/bus"
+if ! pgrep -u "${UID_NUM}" -x dbus-daemon >/dev/null 2>&1 || [ ! -S "${DBUS_SOCKET}" ]; then
+    rm -f "${DBUS_SOCKET}"
+    nohup dbus-daemon --session --address="unix:path=${DBUS_SOCKET}" --nofork --nopidfile \
+        >/tmp/dbus-session.log 2>&1 </dev/null 9>&- &
+    for _ in $(seq 1 30); do
+        [ -S "${DBUS_SOCKET}" ] && break
+        sleep 0.1
+    done
+fi
+
+export DBUS_SESSION_BUS_ADDRESS="unix:path=${DBUS_SOCKET}"
+
+# 5. Start user-space PipeWire audio/video router, WirePlumber, and PulseAudio compatibility layer
+if command -v pipewire >/dev/null 2>&1 && ! pgrep -u "${UID_NUM}" -x pipewire >/dev/null 2>&1; then
+    nohup pipewire >/tmp/pipewire.log 2>&1 </dev/null 9>&- &
+    for _ in $(seq 1 30); do
+        [ -S "${XDG_RUNTIME_DIR}/pipewire-0" ] && break
+        sleep 0.1
+    done
+fi
+
+if command -v wireplumber >/dev/null 2>&1 && ! pgrep -u "${UID_NUM}" -x wireplumber >/dev/null 2>&1; then
+    nohup wireplumber >/tmp/wireplumber.log 2>&1 </dev/null 9>&- &
+fi
+
+if command -v pipewire-pulse >/dev/null 2>&1 && ! pgrep -u "${UID_NUM}" -x pipewire-pulse >/dev/null 2>&1; then
+    nohup pipewire-pulse >/tmp/pipewire-pulse.log 2>&1 </dev/null 9>&- &
+fi

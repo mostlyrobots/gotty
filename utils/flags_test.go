@@ -60,3 +60,38 @@ func TestApplyDefaultValues_AndFlags_AndConfigFile(t *testing.T) {
 		t.Fatalf("unexpected values after ApplyFlags: %+v", opts)
 	}
 }
+
+func TestShouldLoadConfigFile_SkipsDirectoryAtDefaultGottyPath(t *testing.T) {
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+
+	// 1. Missing ~/.gotty with explicitlySet=false -> false
+	if ShouldLoadConfigFile("~/.gotty", false) {
+		t.Fatal("expected missing ~/.gotty to be skipped when not explicitly set")
+	}
+
+	// 2. Directory at ~/.gotty (created by pkg/userconfig for ~/.gotty/config.yaml) -> false when not explicitly set
+	dotGottyDir := filepath.Join(fakeHome, ".gotty")
+	if err := os.MkdirAll(dotGottyDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if ShouldLoadConfigFile("~/.gotty", false) {
+		t.Fatal("expected directory at ~/.gotty to be skipped when --config is not explicitly set")
+	}
+
+	// 3. Explicit --config pointing to directory -> true (so ApplyConfigFile surfaces the error)
+	if !ShouldLoadConfigFile("~/.gotty", true) {
+		t.Fatal("expected explicit --config to return true")
+	}
+
+	// 4. Regular HCL file at ~/.gotty -> true even when not explicitly set
+	if err := os.Remove(dotGottyDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dotGottyDir, []byte(`port = "9090"`+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if !ShouldLoadConfigFile("~/.gotty", false) {
+		t.Fatal("expected regular file at ~/.gotty to be loaded")
+	}
+}

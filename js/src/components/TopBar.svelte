@@ -5,15 +5,24 @@
   import NewTabButton from "./NewTabButton.svelte";
   import PreviewButton from "./PreviewButton.svelte";
   import SettingsButton from "./SettingsButton.svelte";
-  import type { SessionTab } from "../api";
+  import {
+    FALLBACK_CONTAINER_PLUGINS,
+    type ContainerPluginStatus,
+    type SessionTab,
+  } from "../api";
 
   interface Props {
     tabs: SessionTab[];
     activeTabId: string;
+    isHostAccess?: boolean;
+    plugins?: ContainerPluginStatus[];
     onSelect: (id: string) => void;
     onClose: (id: string) => void;
     onRename: (id: string, newName: string) => void;
     onNewTab: (mode?: string) => void;
+    onRefreshContainers?: () => void;
+    onStopContainer?: (id: string) => void;
+    onRestartContainer?: (id: string) => void;
     onToggleSettings: () => void;
     onUploadClick: () => void;
     defaultMode?: string;
@@ -22,26 +31,41 @@
   let {
     tabs,
     activeTabId,
+    isHostAccess,
+    plugins = FALLBACK_CONTAINER_PLUGINS,
     onSelect,
     onClose,
     onRename,
     onNewTab,
+    onRefreshContainers,
+    onStopContainer,
+    onRestartContainer,
     onToggleSettings,
     onUploadClick,
     defaultMode = "sandbox",
   }: Props = $props();
 
   let activeTab = $derived(tabs.find((t) => t.id === activeTabId));
-  let isHostAccess = $derived(tabs.some((t) => t.is_host_access));
+  let effectiveHostAccess = $derived(
+    isHostAccess !== undefined ? isHostAccess : tabs.some((t) => t.is_host_access)
+  );
 </script>
 
 <header class="flex items-center justify-between px-3 h-10 bg-[#11111b] border-b border-[#313244] select-none shrink-0 relative z-30">
   <div class="flex items-center gap-1.5 min-w-0 flex-1">
     <div class="min-w-0 flex-1 overflow-x-auto no-scrollbar">
-      <TabList {tabs} {activeTabId} {onSelect} {onClose} {onRename} {onNewTab} />
+      <TabList {tabs} {activeTabId} {plugins} {onSelect} {onClose} {onRename} {onNewTab} />
     </div>
     <div class="shrink-0 relative z-50">
-      <NewTabButton {onNewTab} {isHostAccess} {defaultMode} />
+      <NewTabButton
+        {onNewTab}
+        isHostAccess={effectiveHostAccess}
+        {defaultMode}
+        {plugins}
+        {onRefreshContainers}
+        {onStopContainer}
+        {onRestartContainer}
+      />
     </div>
   </div>
 

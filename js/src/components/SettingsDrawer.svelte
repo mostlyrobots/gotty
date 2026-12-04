@@ -1,7 +1,14 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import { fly, fade } from "svelte/transition";
   import { X, Save, Sparkles } from "lucide-svelte";
-  import { DEFAULT_USER_CONFIG, TERMINAL_THEMES, type UserConfig } from "../api";
+  import {
+    DEFAULT_USER_CONFIG,
+    FALLBACK_CONTAINER_PLUGINS,
+    TERMINAL_THEMES,
+    type ContainerPluginStatus,
+    type UserConfig,
+  } from "../api";
   import {
     GOOGLE_WEB_FONTS,
     POPULAR_SYSTEM_FONTS,
@@ -13,11 +20,23 @@
   interface Props {
     open: boolean;
     config: UserConfig;
+    plugins?: ContainerPluginStatus[];
+    isHostAccess?: boolean;
     onClose: () => void;
     onSave: (cfg: UserConfig) => Promise<void>;
   }
 
-  let { open, config, onClose, onSave }: Props = $props();
+  let {
+    open,
+    config,
+    plugins = FALLBACK_CONTAINER_PLUGINS,
+    isHostAccess = true,
+    onClose,
+    onSave,
+  }: Props = $props();
+  let effectivePlugins = $derived(
+    plugins && plugins.length > 0 ? plugins : FALLBACK_CONTAINER_PLUGINS
+  );
   let draft = $state<UserConfig>(structuredClone(DEFAULT_USER_CONFIG));
   let saving = $state(false);
 
@@ -77,12 +96,20 @@
 
   $effect(() => {
     if (open) {
-      draft = structuredClone(config);
-      hasLocalFontApi = typeof window !== "undefined" && "queryLocalFonts" in window;
-      const detected = detectInstalledPopularFonts();
-      detectedFonts = detected;
-      const val = getSelectedFontValue();
-      customMode = val === "__custom__";
+      const nextCfg = structuredClone(config);
+      const hostAllowed = isHostAccess;
+      const fallbackId = effectivePlugins[0]?.id || "sandbox";
+      untrack(() => {
+        if (!hostAllowed && nextCfg.session.default_mode === "host") {
+          nextCfg.session.default_mode = fallbackId;
+        }
+        draft = nextCfg;
+        hasLocalFontApi = typeof window !== "undefined" && "queryLocalFonts" in window;
+        const detected = detectInstalledPopularFonts();
+        detectedFonts = detected;
+        customMode = false;
+        customMode = getSelectedFontValue() === "__custom__";
+      });
     }
   });
 
@@ -284,10 +311,17 @@ let status = "ready"; // 0 O l 1 I
           <span class="text-[#bac2de]">Default Shell Environment</span>
           <select
             bind:value={draft.session.default_mode}
+            data-testid="default-mode-select"
             class="w-full bg-[#1e1e2e] border border-[#313244] rounded-md px-2.5 py-1.5 text-[#cdd6f4] outline-none focus:border-[#89b4fa]"
           >
-            <option value="sandbox">Unprivileged Container (Isolated Sandbox)</option>
-            <option value="host">Host Direct Shell (Requires Sudo)</option>
+            {#each effectivePlugins as plugin (plugin.id)}
+              <option value={plugin.id}>
+                {plugin.description ? `${plugin.name} (${plugin.description})` : plugin.name}
+              </option>
+            {/each}
+            {#if isHostAccess}
+              <option value="host">Host Direct Shell (Requires Sudo)</option>
+            {/if}
           </select>
         </label>
       </div>

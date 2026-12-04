@@ -11,6 +11,7 @@ type CircularBuffer struct {
 	capacity int
 	start    int
 	length   int
+	wrapped  bool
 }
 
 // NewCircularBuffer creates a new CircularBuffer with the given capacity in bytes.
@@ -36,6 +37,9 @@ func (cb *CircularBuffer) Write(p []byte) (int, error) {
 
 	// If p is larger than or equal to capacity, only keep the last capacity bytes.
 	if n >= cb.capacity {
+		if cb.length+n > cb.capacity {
+			cb.wrapped = true
+		}
 		copy(cb.buf, p[n-cb.capacity:])
 		cb.start = 0
 		cb.length = cb.capacity
@@ -58,6 +62,7 @@ func (cb *CircularBuffer) Write(p []byte) (int, error) {
 		overflow := (cb.length + n) - cb.capacity
 		cb.start = (cb.start + overflow) % cb.capacity
 		cb.length = cb.capacity
+		cb.wrapped = true
 	}
 
 	return n, nil
@@ -65,11 +70,17 @@ func (cb *CircularBuffer) Write(p []byte) (int, error) {
 
 // Bytes returns a chronological copy of all buffered bytes.
 func (cb *CircularBuffer) Bytes() []byte {
+	out, _ := cb.BytesAndWrapped()
+	return out
+}
+
+// BytesAndWrapped returns a chronological copy of all buffered bytes and whether older bytes were overwritten.
+func (cb *CircularBuffer) BytesAndWrapped() ([]byte, bool) {
 	cb.mu.RLock()
 	defer cb.mu.RUnlock()
 
 	if cb.length == 0 {
-		return nil
+		return nil, cb.wrapped
 	}
 
 	out := make([]byte, cb.length)
@@ -80,7 +91,7 @@ func (cb *CircularBuffer) Bytes() []byte {
 		copy(out[:firstPart], cb.buf[cb.start:])
 		copy(out[firstPart:], cb.buf[:cb.length-firstPart])
 	}
-	return out
+	return out, cb.wrapped
 }
 
 // Len returns the current number of stored bytes.
@@ -96,4 +107,5 @@ func (cb *CircularBuffer) Reset() {
 	defer cb.mu.Unlock()
 	cb.start = 0
 	cb.length = 0
+	cb.wrapped = false
 }

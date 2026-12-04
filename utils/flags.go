@@ -105,6 +105,23 @@ func ApplyFlags(
 	}
 }
 
+// ShouldLoadConfigFile returns true if configFile should be loaded via ApplyConfigFile.
+// When --config is not explicitly set (default "~/.gotty"), missing files and directories
+// (such as ~/.gotty/ used by per-user config.yaml) are skipped cleanly.
+func ShouldLoadConfigFile(configFile string, explicitlySet bool) bool {
+	if explicitlySet {
+		return true
+	}
+	fi, err := os.Stat(homedir.Expand(configFile))
+	if err != nil {
+		return !os.IsNotExist(err)
+	}
+	if fi.IsDir() {
+		return false
+	}
+	return true
+}
+
 func ApplyConfigFile(filePath string, options ...interface{}) error {
 	filePath = homedir.Expand(filePath)
 	if _, err := os.Stat(filePath); os.IsNotExist(err) {

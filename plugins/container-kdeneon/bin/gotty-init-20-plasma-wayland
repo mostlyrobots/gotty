@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# SysV Stage 20: Start headless KWin Wayland + KDE Plasma 6 desktop session
+set -u
+
+UID_NUM="$(id -u)"
+USER_NAME="${USER:-${GOTTY_USER:-$(id -un 2>/dev/null || echo user)}}"
+export USER="${USER_NAME}"
+export HOME="${HOME:-/home/${USER_NAME}}"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/xdg-runtime-${UID_NUM}}"
+export XDG_SESSION_TYPE="wayland"
+export XDG_CURRENT_DESKTOP="KDE"
+export XDG_SESSION_DESKTOP="KDE"
+export KDE_FULL_SESSION="true"
+export KDE_SESSION_VERSION="6"
+export QT_QPA_PLATFORM="wayland;xcb"
+export GDK_BACKEND="wayland,x11"
+
+# 1. Ensure DRI GPU render/card nodes are accessible for VA-API / EGL inside the container
+sudo chmod 0666 /dev/dri/card* /dev/dri/render* 2>/dev/null || true
+
+# 2. Launch headless KDE Plasma 6 Wayland session (uses /usr/local/bin/kwin_wayland --virtual wrapper
+#    so startplasma-wayland -> kwin_wayland_wrapper --xwayland starts one virtual compositor + plasmashell)
+if ! pgrep -u "${UID_NUM}" -x kwin_wayland >/dev/null 2>&1; then
+    unset DISPLAY WAYLAND_DISPLAY
+    rm -f "${XDG_RUNTIME_DIR}"/wayland-* /tmp/.X11-unix/X* 2>/dev/null || true
+    nohup startplasma-wayland >/tmp/kwin-plasma.log 2>&1 </dev/null 9>&- &
+fi
+
+# 3. Wait up to 10s for the Wayland socket (${XDG_RUNTIME_DIR}/wayland-*) to appear
+FOUND_WAYLAND=""
+for _ in $(seq 1 100); do
+    for sock in "${XDG_RUNTIME_DIR}"/wayland-*; do
+        case "${sock}" in
+            *.lock) continue ;;
+        esac
+        if [ -S "${sock}" ]; then
+            FOUND_WAYLAND="$(basename "${sock}")"
+            break 2
+        fi
+    done
+    sleep 0.1
+done
+
+if [ -n "${FOUND_WAYLAND}" ]; then
+    export WAYLAND_DISPLAY="${FOUND_WAYLAND}"
+fi
+
+# Detect Xwayland display socket (wait briefly up to 2s if Xwayland is starting)
+FOUND_DISPLAY=""
+for _ in $(seq 1 20); do
+    for xsock in /tmp/.X11-unix/X*; do
+        if [ -S "${xsock}" ]; then
+            FOUND_DISPLAY=":${xsock#/tmp/.X11-unix/X}"
+            break 2
+        fi
+    done
+    sleep 0.1
+done
+if [ -n "${FOUND_DISPLAY}" ]; then
+    export DISPLAY="${FOUND_DISPLAY}"
+fi
+
+# Propagate Wayland/KDE session vars into session D-Bus activation environment for xdg-desktop-portal-kde
+if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+    dbus-update-activation-environment \
+        WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SESSION_DESKTOP \
+        KDE_FULL_SESSION KDE_SESSION_VERSION QT_QPA_PLATFORM \
+        XDG_RUNTIME_DIR DISPLAY PATH HOME USER \
+        2>/dev/null || true
+fi
+
+# Wait up to 8s for plasmashell to register; launch fallback if plasma_session has not started it yet
+if command -v plasmashell >/dev/null 2>&1; then
+    for _ in $(seq 1 40); do
+        pgrep -u "${UID_NUM}" -x plasmashell >/dev/null 2>&1 && break
+        sleep 0.2
+    done
+    if ! pgrep -u "${UID_NUM}" -x plasmashell >/dev/null 2>&1 && [ -n "${WAYLAND_DISPLAY:-}" ]; then
+        nohup plasmashell >/tmp/plasmashell.log 2>&1 </dev/null 9>&- &
+    fi
+fi
+
+# Seed unattended KDE RemoteDesktop permission and actively D-Bus-activate xdg-desktop-portal + xdg-desktop-portal-kde
+if command -v dbus-send >/dev/null 2>&1 && [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+    dbus-send --session --type=method_call --print-reply --reply-timeout=3000 \
+        --dest=org.freedesktop.impl.portal.PermissionStore \
+        /org/freedesktop/impl/portal/PermissionStore \
+        org.freedesktop.impl.portal.PermissionStore.SetPermission \
+        string:"kde-authorized" boolean:true string:"remote-desktop" string:"" array:string:"yes" \
+        >/dev/null 2>&1 || true
+
+    _portal_deadline=$((SECONDS + 5))
+    while :; do
+        if dbus-send --session --dest=org.freedesktop.portal.Desktop \
+            --type=method_call --print-reply --reply-timeout=5000 \
+            /org/freedesktop/portal/desktop \
+            org.freedesktop.DBus.Properties.Get \
+            string:"org.freedesktop.portal.RemoteDesktop" string:"version" \
+            >/dev/null 2>&1; then
+            break
+        fi
+        [ "${SECONDS}" -ge "${_portal_deadline}" ] && break
+        sleep 0.2
+    done
+    unset _portal_deadline
+fi

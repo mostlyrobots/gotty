@@ -201,10 +201,42 @@ func TestRESTAPI_AuthSessionsUploadAndConfig(t *testing.T) {
 	ts := httptest.NewServer(handler)
 	defer ts.Close()
 
-	// 1. Unmapped user -> 403 Forbidden
+	// 1. Unauthenticated GET / health check -> 200 OK (static shell), while control-plane and preview subresources require auth
+	resp, err := http.Get(ts.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK for unauthenticated GET / health check, got %d", resp.StatusCode)
+	}
+
+	for _, protectedPath := range []string{"/api/sessions", "/auth_token.js", "/ws"} {
+		resp, err = http.Get(ts.URL + protectedPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 Forbidden for unauthenticated %s, got %d", protectedPath, resp.StatusCode)
+		}
+	}
+
+	reqSub, _ := http.NewRequest(http.MethodGet, ts.URL+"/subresource.js", nil)
+	reqSub.AddCookie(&http.Cookie{Name: previewTargetCookie, Value: "http|localhost|3000"})
+	resp, err = http.DefaultClient.Do(reqSub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden for unauthenticated /subresource.js with preview cookie, got %d", resp.StatusCode)
+	}
+
+	// 1b. Unmapped user -> 403 Forbidden
 	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/sessions", nil)
 	req.Header.Set("X-Forwarded-User", "unknown@example.com")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err = http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -234,14 +266,20 @@ func TestRESTAPI_AuthSessionsUploadAndConfig(t *testing.T) {
 		t.Fatalf("unexpected create response: %+v", createResp)
 	}
 
-	// 2b. Verify default-user fallback when headers are missing
+	// 2b. Verify default-user fallback when headers are missing (loopback allowed, non-loopback rejected)
 	srv.options.DefaultUser = "devuser"
 	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/api/sessions", nil)
 	resp, err = http.DefaultClient.Do(req)
 	if err != nil || resp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 OK via DefaultUser fallback, got %d (err=%v)", resp.StatusCode, err)
+		t.Fatalf("expected 200 OK via DefaultUser fallback on loopback, got %d (err=%v)", resp.StatusCode, err)
 	}
 	resp.Body.Close()
+
+	nonLoopbackReq := httptest.NewRequest(http.MethodGet, "/api/sessions", nil)
+	nonLoopbackReq.RemoteAddr = "10.88.0.4:54321"
+	if user, src := srv.resolveRequestUser(nonLoopbackReq); user != "" || src != "" {
+		t.Fatalf("expected non-loopback DefaultUser fallback to be rejected when EnableProxyAuth=true, got user=%q src=%q", user, src)
+	}
 	srv.options.DefaultUser = ""
 
 	// 3. Upload file to active $PWD via POST /api/sessions/:id/upload
@@ -545,5 +583,371 @@ func TestOSCRingStripper_AndConflictingHeaders(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("expected 403 Forbidden for conflicting identity headers, got %d", resp.StatusCode)
+	}
+}
+
+func TestSessionManager_AltScreenAndModePreservationAcrossWrap(t *testing.T) {
+	ps := newPipeSlave("")
+	defer ps.Close()
+
+	sm := NewSessionManager(func(u *auth.UserIdentity, id SessionID, mode string) (Slave, error) {
+		return ps, nil
+	})
+	sm.ringBufferSize = 64
+
+	user := &auth.UserIdentity{Username: "devuser", UID: 1000, GID: 1000}
+	sess, err := sm.CreateSession(user, "Sandbox TUI", "sandbox", 0)
+	if err != nil {
+		t.Fatalf("CreateSession failed: %v", err)
+	}
+
+	// 1. Normal shell output before entering alt-screen (not wrapped past ?1049h) must NOT get ?1049h prepended.
+	_, _ = ps.pw.Write([]byte("bash$ agy\r\n\x1b[?1049h\x1b[?25l\x1b[?1003h\x1b[?1006h\x1b[?2004hTUI"))
+	time.Sleep(30 * time.Millisecond)
+
+	c1, err := sm.Attach(sess.ID, "devuser")
+	if err != nil {
+		t.Fatalf("Attach c1 failed: %v", err)
+	}
+	buf := make([]byte, 256)
+	n, _ := c1.Read(buf)
+	_ = c1.Close()
+	got1 := string(buf[:n])
+	if !strings.HasPrefix(got1, "bash$ agy\r\n\x1b[?1049h") {
+		t.Fatalf("expected normal shell history before ?1049h, got %q", got1)
+	}
+
+	// 2. Overflow the 64B RingBuffer so initial ?1049h/mouse/paste modes wrap off,
+	//    landing mid-UTF-8 ("⣾" = \xe2\xa3\xbe) and mid-SGR ("\x1b[38;5;109m").
+	//    Craft a 70-byte chunk whose last 64 bytes start at ";5;109m" (index 6 of "\xe2\xa3\xbe\x1b[38;5;109m...").
+	payload := "\xe2\xa3\xbe\x1b[38;5;109m" + strings.Repeat("X", 56)
+	if len(payload) != 70 {
+		t.Fatalf("expected 70-byte payload, got %d", len(payload))
+	}
+	_, _ = ps.pw.Write([]byte(payload))
+	time.Sleep(30 * time.Millisecond)
+
+	c2, err := sm.Attach(sess.ID, "devuser")
+	if err != nil {
+		t.Fatalf("Attach c2 failed: %v", err)
+	}
+	n, _ = c2.Read(buf)
+	_ = c2.Close()
+	got2 := string(buf[:n])
+
+	if !strings.HasPrefix(got2, "\x1b[?1049h"+strings.Repeat("X", 56)) {
+		t.Fatalf("expected wrapped TUI replay to prepend ?1049h and trim ';5;109m', got %q", got2)
+	}
+	for _, wantMode := range []string{"\x1b[?25l", "\x1b[?1003h", "\x1b[?1006h", "\x1b[?2004h"} {
+		if !strings.HasSuffix(got2, "\x1b[?25l\x1b[?1003h\x1b[?1006h\x1b[?2004h") {
+			t.Fatalf("expected active non-alt modes restored at end (missing %q), got %q", wantMode, got2)
+		}
+	}
+
+	// 3. Suspend TUI (Ctrl+Z -> ?1049l) without overflowing the whole buffer:
+	//    earliest toggle in replay is ?1049l, so preceding TUI bytes still get ?1049h prepended,
+	//    while ending in normal shell mode with reset cursor/mouse/paste.
+	_, _ = ps.pw.Write([]byte("\x1b[?1049l\x1b[?25h\x1b[?1003l\x1b[?1006l\x1b[?2004lshell$ "))
+	time.Sleep(30 * time.Millisecond)
+
+	c3, err := sm.Attach(sess.ID, "devuser")
+	if err != nil {
+		t.Fatalf("Attach c3 failed: %v", err)
+	}
+	n, _ = c3.Read(buf)
+	_ = c3.Close()
+	got3 := string(buf[:n])
+	if !strings.HasPrefix(got3, "\x1b[?1049h") || !strings.HasSuffix(got3, "shell$ ") {
+		t.Fatalf("expected ?1049h prefix before ?1049l and clean 'shell$ ' suffix, got %q", got3)
+	}
+}
+
+type pidMockSlave struct {
+	*pipeSlave
+	pid         int
+	isContainer bool
+}
+
+func (m *pidMockSlave) IsSandboxedContainer() bool { return m.isContainer }
+func (m *pidMockSlave) ResolveContainerPID() (int, error) {
+	return m.pid, nil
+}
+
+func TestSessionManager_PluginModesTerminateByModeAndActivePIDResolution(t *testing.T) {
+	reg := NewPluginRegistryFromSlice([]ContainerPlugin{
+		SynthesizedSandboxPlugin("gotty-sandbox:latest"),
+		{
+			ID:      "kdeneon",
+			Name:    "KDE Neon Desktop",
+			Order:   20,
+			Enabled: true,
+			Image:   "gotty-kdeneon:latest",
+		},
+	}, "")
+
+	pidByMode := map[string]int{
+		"sandbox": 1111,
+		"kdeneon": 2222,
+	}
+
+	sm := NewSessionManagerWithRegistry(func(u *auth.UserIdentity, id SessionID, mode string) (Slave, error) {
+		isCont := mode != "host"
+		return &pidMockSlave{
+			pipeSlave:   newPipeSlave(""),
+			pid:         pidByMode[mode],
+			isContainer: isCont,
+		}, nil
+	}, reg)
+	defer sm.CloseAll()
+
+	admin := &auth.UserIdentity{Username: "admin", UID: 1000, GID: 1000, IsHostAccess: true}
+	guest := &auth.UserIdentity{Username: "guest", UID: 1002, GID: 1002, IsHostAccess: false}
+
+	// 1. Mode validation & fallback
+	sHost, err := sm.CreateSession(admin, "Host", "host", 0)
+	if err != nil || sHost.Mode != "host" {
+		t.Fatalf("expected admin 'host' mode, got %q (err=%v)", sHost.Mode, err)
+	}
+	sGuestFallback, err := sm.CreateSession(guest, "Guest Host Attempt", "host", 0)
+	if err != nil || sGuestFallback.Mode != "sandbox" {
+		t.Fatalf("expected unprivileged 'host' to fall back to 'sandbox', got %q (err=%v)", sGuestFallback.Mode, err)
+	}
+	sUnknownFallback, err := sm.CreateSession(admin, "Unknown", "nonexistent-plugin", 0)
+	if err != nil || sUnknownFallback.Mode != "sandbox" {
+		t.Fatalf("expected unknown plugin to fall back to 'sandbox', got %q (err=%v)", sUnknownFallback.Mode, err)
+	}
+
+	time.Sleep(5 * time.Millisecond)
+	sKDE1, err := sm.CreateSession(admin, "KDE 1", "kdeneon", 0)
+	if err != nil || sKDE1.Mode != "kdeneon" || sKDE1.ContainerID != "gotty-kdeneon-admin" {
+		t.Fatalf("unexpected kdeneon session: %+v (err=%v)", sKDE1, err)
+	}
+	if _, err := sm.CreateSession(admin, "KDE 2", "kdeneon", 0); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Deterministic ResolveSandboxContainerPID: most-recently-created container is kdeneon (2222)
+	for i := 0; i < 10; i++ {
+		pid, has := sm.ResolveSandboxContainerPID("admin")
+		if !has || pid != 2222 {
+			t.Fatalf("iteration %d: expected most-recently-created container PID 2222, got %d (has=%v)", i, pid, has)
+		}
+	}
+
+	// Attaching to sUnknownFallback ("sandbox", PID 1111) makes it the most-recently-attached session
+	time.Sleep(5 * time.Millisecond)
+	client, err := sm.Attach(sUnknownFallback.ID, "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	for i := 0; i < 10; i++ {
+		pid, has := sm.ResolveSandboxContainerPID("admin")
+		if !has || pid != 1111 {
+			t.Fatalf("iteration %d: expected most-recently-attached container PID 1111, got %d (has=%v)", i, pid, has)
+		}
+	}
+
+	// Explicit session_id override selects kdeneon (2222) even though sandbox was attached most recently
+	if pid, has := sm.ResolveSandboxContainerPIDForSession("admin", sKDE1.ID); !has || pid != 2222 {
+		t.Fatalf("expected preferred session_id override PID 2222, got %d (has=%v)", pid, has)
+	}
+
+	// 3. TerminateSessionsByMode closes only admin's 2 kdeneon sessions
+	closed := sm.TerminateSessionsByMode("admin", "kdeneon")
+	if closed != 2 {
+		t.Fatalf("expected 2 closed kdeneon sessions, got %d", closed)
+	}
+	remaining := sm.ListSessions("admin")
+	if len(remaining) != 2 {
+		t.Fatalf("expected 2 remaining admin sessions (host + sandbox), got %+v", remaining)
+	}
+}
+
+func TestRESTAPI_ContainersListStopRestartAndPreviewIsolation(t *testing.T) {
+	tmp := t.TempDir()
+	homeDir := filepath.Join(tmp, "home", "lcoady")
+	if err := os.MkdirAll(homeDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	pluginsDir := filepath.Join(tmp, "plugins")
+	if err := os.MkdirAll(filepath.Join(pluginsDir, "container-sandbox"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(pluginsDir, "container-kdeneon"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(pluginsDir, "container-sandbox", "plugin.yaml"), []byte(
+		"id: \"sandbox\"\nname: \"Sandbox Shell\"\ndescription: \"Lightweight Ubuntu CLI container\"\nicon: \"box\"\norder: 10\nenabled: true\nimage: \"gotty-sandbox:latest\"\n",
+	), 0644)
+	_ = os.WriteFile(filepath.Join(pluginsDir, "container-kdeneon", "plugin.yaml"), []byte(
+		"id: \"kdeneon\"\nname: \"KDE Neon Desktop\"\ndescription: \"Plasma 6 Wayland + Webshine Gateway\"\nicon: \"monitor\"\norder: 20\nenabled: true\nimage: \"gotty-kdeneon:latest\"\n",
+	), 0644)
+
+	stateDir := filepath.Join(tmp, "runtime-state")
+	if err := os.MkdirAll(stateDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	mockPodman := writeMockRuntime(t, stateDir)
+
+	passwdFile := filepath.Join(tmp, "passwd")
+	groupFile := filepath.Join(tmp, "group")
+	_ = os.WriteFile(passwdFile, []byte("lcoady:x:1000:1000:Liam Coady,lcoady@example.com,,,:"+homeDir+":/bin/bash\n"), 0644)
+	_ = os.WriteFile(groupFile, []byte("wheel:x:10:lcoady\n"), 0644)
+
+	srv, err := New(&mockFactory{}, &Options{
+		Address:          "127.0.0.1",
+		Port:             "0",
+		Path:             "/",
+		Quiet:            true,
+		EnableProxyAuth:  true,
+		PasswdFile:       passwdFile,
+		GroupFile:        groupFile,
+		PluginsDir:       pluginsDir,
+		ContainerRuntime: mockPodman,
+	})
+	if err != nil {
+		t.Fatalf("failed to create server: %v", err)
+	}
+	defer srv.sessionManager.CloseAll()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ts := httptest.NewServer(srv.setupHandlers(ctx, cancel, "/", newCounter(0)))
+	defer ts.Close()
+
+	// 1. Preview Referer isolation MUST block /api/containers and /api/containers/:id/stop
+	for _, blockedReq := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/api/containers"},
+		{http.MethodPost, "/api/containers/sandbox/stop"},
+	} {
+		req, _ := http.NewRequest(blockedReq.method, ts.URL+blockedReq.path, nil)
+		req.Header.Set("X-Forwarded-User", "lcoady@example.com")
+		req.Header.Set("Referer", ts.URL+"/preview/localhost:3000/app")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 Forbidden for %s %s from preview Referer, got %d", blockedReq.method, blockedReq.path, resp.StatusCode)
+		}
+	}
+
+	// 2. GET /api/containers initially shows both plugins stopped and is_host_access=true
+	getContainers := func() (bool, []PluginContainerStatus) {
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/containers", nil)
+		req.Header.Set("X-Forwarded-User", "lcoady@example.com")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /api/containers returned %d", resp.StatusCode)
+		}
+		var payload struct {
+			IsHostAccess bool                    `json:"is_host_access"`
+			Plugins      []PluginContainerStatus `json:"plugins"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+			t.Fatal(err)
+		}
+		return payload.IsHostAccess, payload.Plugins
+	}
+
+	isHost, plugins := getContainers()
+	if !isHost || len(plugins) != 2 || plugins[0].ID != "sandbox" || plugins[0].Running || plugins[1].ID != "kdeneon" || plugins[1].Running {
+		t.Fatalf("unexpected initial GET /api/containers: isHost=%v plugins=%+v", isHost, plugins)
+	}
+
+	// 3. Spawn two kdeneon tabs via POST /api/sessions -> kdeneon becomes running
+	for i := 0; i < 2; i++ {
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/sessions", strings.NewReader(`{"mode":"kdeneon"}`))
+		req.Header.Set("X-Forwarded-User", "lcoady@example.com")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil || resp.StatusCode != http.StatusCreated {
+			t.Fatalf("POST /api/sessions(kdeneon) #%d failed: status=%d err=%v", i+1, resp.StatusCode, err)
+		}
+		resp.Body.Close()
+	}
+
+	_, plugins = getContainers()
+	if plugins[0].Running || !plugins[1].Running {
+		t.Fatalf("expected sandbox=stopped and kdeneon=running, got %+v", plugins)
+	}
+
+	// 4. POST /api/containers/kdeneon/restart terminates the 2 old tabs, restarts container, and creates 1 new tab
+	reqRestart, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/containers/kdeneon/restart", nil)
+	reqRestart.Header.Set("X-Forwarded-User", "lcoady@example.com")
+	respRestart, err := http.DefaultClient.Do(reqRestart)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if respRestart.StatusCode != http.StatusCreated && respRestart.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/containers/kdeneon/restart returned %d", respRestart.StatusCode)
+	}
+	var restartSess struct {
+		SessionID    string `json:"session_id"`
+		ID           string `json:"id"`
+		Name         string `json:"name"`
+		Username     string `json:"username"`
+		Mode         string `json:"mode"`
+		IsHostAccess bool   `json:"is_host_access"`
+		CreatedAt    string `json:"created_at"`
+	}
+	_ = json.NewDecoder(respRestart.Body).Decode(&restartSess)
+	respRestart.Body.Close()
+
+	if restartSess.SessionID == "" || restartSess.ID != restartSess.SessionID || restartSess.Mode != "kdeneon" || restartSess.Username != "lcoady" || !restartSess.IsHostAccess || restartSess.CreatedAt == "" {
+		t.Fatalf("unexpected restart response payload: %+v", restartSess)
+	}
+	if active := srv.sessionManager.ListSessions("lcoady"); len(active) != 1 || string(active[0].ID) != restartSess.ID {
+		t.Fatalf("expected exactly 1 active session after restart, got %+v", active)
+	}
+
+	// 5. POST /api/containers/kdeneon/stop stops container and closes the active kdeneon session
+	reqStop, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/containers/kdeneon/stop", nil)
+	reqStop.Header.Set("X-Forwarded-User", "lcoady@example.com")
+	respStop, err := http.DefaultClient.Do(reqStop)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if respStop.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/containers/kdeneon/stop returned %d", respStop.StatusCode)
+	}
+	var stopPayload struct {
+		Status         string `json:"status"`
+		ClosedSessions int    `json:"closed_sessions"`
+	}
+	_ = json.NewDecoder(respStop.Body).Decode(&stopPayload)
+	respStop.Body.Close()
+
+	if stopPayload.Status != "stopped" || stopPayload.ClosedSessions != 1 {
+		t.Fatalf("unexpected stop response: %+v", stopPayload)
+	}
+	_, plugins = getContainers()
+	if plugins[1].Running {
+		t.Fatalf("expected kdeneon to be stopped after /stop, got %+v", plugins[1])
+	}
+	if active := srv.sessionManager.ListSessions("lcoady"); len(active) != 0 {
+		t.Fatalf("expected 0 active sessions after /stop, got %+v", active)
+	}
+
+	// 6. Unknown plugin returns 404 Not Found
+	req404, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/containers/unknown/stop", nil)
+	req404.Header.Set("X-Forwarded-User", "lcoady@example.com")
+	resp404, err := http.DefaultClient.Do(req404)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp404.Body.Close()
+	if resp404.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown plugin stop, got %d", resp404.StatusCode)
 	}
 }

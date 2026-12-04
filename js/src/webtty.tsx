@@ -149,6 +149,17 @@ export class WebTTY {
         this.connection = connection;
 
         const setup = () => {
+            let lastCols = 0;
+            let lastRows = 0;
+            const sendResizeIfChanged = (columns: number, rows: number) => {
+                if (columns <= 0 || rows <= 0 || (columns === lastCols && rows === lastRows)) {
+                    return;
+                }
+                lastCols = columns;
+                lastRows = rows;
+                this.sendResizeTerminal(columns, rows);
+            };
+
             connection.onOpen(() => {
                 const termInfo = this.term.info();
 
@@ -157,10 +168,10 @@ export class WebTTY {
                 this.initializeConnection(this.args, this.authToken);
 
                 this.term.onResize((columns: number, rows: number) => {
-                    this.sendResizeTerminal(columns, rows);
+                    sendResizeIfChanged(columns, rows);
                 });
 
-                this.sendResizeTerminal(termInfo.columns, termInfo.rows);
+                sendResizeIfChanged(termInfo.columns, termInfo.rows);
 
                 this.sendSetEncoding("base64");
 

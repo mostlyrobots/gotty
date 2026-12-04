@@ -14,6 +14,8 @@ export class GoTTYXterm {
     term: Terminal;
 
     resizeListener: () => void;
+    windowResizeHandler: () => void;
+    windowResizeTimer?: ReturnType<typeof setTimeout>;
 
     message: HTMLElement;
     messageTimeout: number;
@@ -57,9 +59,22 @@ export class GoTTYXterm {
         this.messageTimeout = 2000;
 
         this.resizeListener = () => {
+            if (this.elem.clientWidth === 0 || this.elem.clientHeight === 0) {
+                return;
+            }
             this.fitAddOn.fit();
             this.term.scrollToBottom();
             this.showMessage(String(this.term.cols) + "x" + String(this.term.rows), this.messageTimeout);
+        };
+
+        this.windowResizeHandler = () => {
+            if (this.windowResizeTimer !== undefined) {
+                clearTimeout(this.windowResizeTimer);
+            }
+            this.windowResizeTimer = setTimeout(() => {
+                this.windowResizeTimer = undefined;
+                this.resizeListener();
+            }, 60);
         };
 
         this.term.open(elem);
@@ -74,7 +89,9 @@ export class GoTTYXterm {
             console.warn("WebGL renderer failed to load, using canvas fallback", e);
         }
 
-        this.term.focus();
+        if (elem.ownerDocument.defaultView?.getComputedStyle(elem).visibility !== "hidden") {
+            this.term.focus();
+        }
         this.resizeListener();
 
         // Pre-register the alt_is_meta handler; it's a no-op unless altIsMeta is true.
@@ -89,7 +106,7 @@ export class GoTTYXterm {
         });
         this.setupOsc7777();
 
-        window.addEventListener("resize", () => { this.resizeListener(); });
+        window.addEventListener("resize", this.windowResizeHandler);
     };
 
     info(): { columns: number, rows: number } {
@@ -107,6 +124,9 @@ export class GoTTYXterm {
     // size overlay. Used when the on-screen keyboard opens or closes, so a
     // user reading the scrollback keeps their place.
     fit(): void {
+        if (this.elem.clientWidth === 0 || this.elem.clientHeight === 0) {
+            return;
+        }
         this.fitAddOn.fit();
     };
 
@@ -317,14 +337,15 @@ export class GoTTYXterm {
     };
 
     onResize(callback: (colmuns: number, rows: number) => void) {
+        this.onResizeHandler?.dispose();
         this.onResizeHandler = this.term.onResize(() => {
             callback(this.term.cols, this.term.rows);
         });
     };
 
     deactivate(): void {
-        this.onDataHandler.dispose();
-        this.onResizeHandler.dispose();
+        this.onDataHandler?.dispose();
+        this.onResizeHandler?.dispose();
         this.term.blur();
     }
 
@@ -334,7 +355,14 @@ export class GoTTYXterm {
     }
 
     close(): void {
-        window.removeEventListener("resize", this.resizeListener);
+        if (this.windowResizeTimer !== undefined) {
+            clearTimeout(this.windowResizeTimer);
+            this.windowResizeTimer = undefined;
+        }
+        if (this.messageTimer) {
+            clearTimeout(this.messageTimer);
+        }
+        window.removeEventListener("resize", this.windowResizeHandler);
         this.term.dispose();
     }
 

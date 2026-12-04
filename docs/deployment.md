@@ -1,6 +1,6 @@
-# End-to-End Deployment & Container Guide
+# End-to-End Deployment & Container Plugin Guide
 
-This guide walks through deploying GoTTY from start to finish: building the binaries and the sandbox container image, provisioning Linux users and groups, configuring the systemd service, and placing [Nginx Proxy Manager (NPM)](https://nginxproxymanager.com/) in front of GoTTY for SSL termination and user authentication.
+This guide walks through deploying GoTTY from start to finish: building the binaries and container plugin images, provisioning Linux users and groups, configuring the systemd service, and placing [Nginx Proxy Manager (NPM)](https://nginxproxymanager.com/) in front of GoTTY for SSL termination and user authentication.
 
 > [!IMPORTANT]
 > **GoTTY is not intended to be exposed directly to the network on its own.**  
@@ -22,15 +22,15 @@ flowchart TB
         end
 
         subgraph Systemd["Host Systemd Service"]
-            GoTTY["/usr/local/bin/gotty\nListening on 127.0.0.1:8080\n(and/or container bridge IP)"]
+            GoTTY["/usr/local/bin/gotty\nListening on 127.0.0.1:8080\n--plugins-dir /usr/local/share/gotty/plugins"]
         end
 
         Passwd["/etc/passwd & /etc/group"]
         HostShell["Native Host Shell PTY\n(Users in gotty-host / wheel / sudo)"]
 
-        subgraph SandboxContainers["User Sandbox Containers (Docker / Podman)"]
-            C1["gotty-alice-<uuid>\nImage: gotty-sandbox:latest\nMount: /home/alice:/home/alice"]
-            C2["gotty-bob-<uuid>\nImage: gotty-sandbox:latest\nMount: /home/bob:/home/bob"]
+        subgraph SingletonContainers["Persistent Singleton User Containers (Docker / Podman)"]
+            C1["gotty-sandbox-alice\nImage: gotty-sandbox:latest (2g / 2 CPUs)\nMount: /home/alice:/home/alice"]
+            C2["gotty-kdeneon-alice\nImage: gotty-kdeneon:latest (8g / 4 CPUs / /dev/dri)\nPlasma 6 Wayland + Webshine"]
         end
     end
 
@@ -38,33 +38,34 @@ flowchart TB
     NPM <-->|"HTTP + WS + X-Forwarded-User"| GoTTY
     GoTTY -->|"Reads"| Passwd
     GoTTY -->|"Mode: host"| HostShell
-    GoTTY -->|"Mode: sandbox\n(docker/podman run)"| C1
-    GoTTY -->|"Mode: sandbox\n(docker/podman run)"| C2
+    GoTTY -->|"Mode: sandbox\n(run -d --init + exec -it)"| C1
+    GoTTY -->|"Mode: kdeneon\n(run -d --init + exec -it)"| C2
 ```
 
-### Why `gotty` Runs on the Host (Systemd) While Spawning Containers
+### Why `gotty` Runs on the Host (Systemd) While Managing Singleton Containers
 1. **Identity & Privilege Resolution**: `gotty` reads the host's `/etc/passwd` and `/etc/group` to resolve the `X-Forwarded-User` header into a real Linux UID, GID, home directory, and group list.
-2. **Sandbox Container Spawning (`Containerfile`)**: When a user opens a `sandbox` tab, `gotty` runs `docker run` or `podman run` using the `gotty-sandbox:latest` image, passing `-u <uid>:<gid>` and bind-mounting only `/home/<username>:/home/<username>`.
+2. **Singleton Container Plugins (`plugins/*/plugin.yaml`)**: When a user selects a container plugin (`sandbox`, `kdeneon`, etc.), `gotty` ensures `gotty-<plugin_id>-<username>` is running in the background (`docker/podman run -d --init ...`) under `-u <uid>:<gid>` with `/home/<username>:/home/<username>` mounted, and attaches each terminal tab via `docker/podman exec -it ... /bin/bash -l`. Closing tabs leaves the container alive until stopped or reset from the UI dropdown.
 3. **Host Shell Spawning**: When a privileged user (a member of `gotty-host`, `wheel`, or `sudo`) opens a `host` tab, `gotty` allocates a host PTY directly and drops privileges to that user's UID and GID.
 
-*(Note: The repository also contains a [`Dockerfile`](../Dockerfile) inherited from upstream GoTTY for running a single standalone GoTTY binary inside an Alpine container, whereas [`Containerfile`](../Containerfile) defines the Ubuntu 24.04 user sandbox image used by the multi-session container backend.)*
+*(Note: The repository also contains a legacy [`Dockerfile`](../Dockerfile) inherited from upstream GoTTY for running a single standalone GoTTY binary inside an Alpine container, whereas [`plugins/`](../plugins) defines the multi-session container environments.)*
 
 ---
 
 ## 2. Step-by-Step Installation
 
 ### Option A: Automated Setup (`./install.sh`)
-Running [`./install.sh`](../install.sh) from the repository root performs steps 1–4 below automatically:
+Running [`./install.sh`](../install.sh) from the repository root builds the Svelte 5 frontend, compiles `gotty` and `godl`, installs `plugins/*` into `/usr/local/share/gotty/plugins/`, builds enabled plugin container images, and configures `/etc/systemd/system/gotty.service`:
 ```bash
 git clone https://github.com/mostlyrobots/gotty.git
 cd gotty
 chmod +x ./install.sh
 ./install.sh
 ```
+*(Optional: Set `GOTTY_PLUGINS=sandbox` to build only specific plugin(s). On machines without `webshine_host_agent`, `container-kdeneon/build.sh` logs a warning and skips cleanly.)*
 
-### Option B: Manual Build & Container Setup
+### Option B: Manual Build & Plugin Setup
 
-#### Step 1: Build the Frontend and Go Binaries
+#### Step 1: Build the Frontend, Go Binaries, and Install Plugins
 Requires Node.js (v20+) and Go (1.24+):
 ```bash
 # 1. Build the Svelte 5 frontend into bindata/static/
@@ -77,30 +78,26 @@ cd ..
 CGO_ENABLED=0 go build -o gotty .
 CGO_ENABLED=0 go build -o godl ./cmd/godl
 
-# 3. Install both binaries to /usr/local/bin
+# 3. Install binaries and plugin definitions
 sudo install -m 0755 gotty /usr/local/bin/gotty
 sudo install -m 0755 godl /usr/local/bin/godl
+sudo mkdir -p /usr/local/share/gotty/plugins
+sudo cp -r plugins/* /usr/local/share/gotty/plugins/
 ```
 
-#### Step 2: Build the `gotty-sandbox:latest` Container Image
-[`Containerfile`](../Containerfile) builds an Ubuntu 24.04 environment for `sandbox` sessions. During the build it:
-- Installs standard CLI and development packages (`build-essential`, `git`, `python3`, `python3-pip`, `python3-venv`, `curl`, `wget`, `jq`, `htop`, `iproute2`, `net-tools`, `dnsutils`, `nano`, `vim-tiny`, `sudo`, etc.).
-- Removes the default `ubuntu` (UID 1000) user so arbitrary host UIDs/GIDs do not collide inside the container.
-- Sets `/etc/passwd` and `/etc/group` permissions inside the container so dynamic UIDs can register an entry on shell startup.
-- Configures passwordless `sudo` inside the isolated container sandbox.
-- Copies the `godl` binary to `/usr/local/bin/godl` inside the image (`gotty` also bind-mounts `/usr/local/bin/godl:/usr/local/bin/godl:ro` at runtime if present on the host).
+#### Step 2: Build the Built-in Plugin Images
+GoTTY ships with two declarative plugins under [`plugins/`](../plugins):
+- **`plugins/container-sandbox`** (`gotty-sandbox:latest`): Ubuntu LTS CLI/dev environment with dynamic `/etc/passwd` UID registration, passwordless `sudo`, `/etc/profile.d/gotty-session.sh`, and `godl`.
+- **`plugins/container-kdeneon`** (`gotty-kdeneon:latest`): KDE Neon Plasma 6 headless Wayland desktop (`kwin_wayland --virtual` + `startplasma-wayland` + PipeWire + `/dev/dri` VA-API) with staged `webshine_host_agent`.
 
-Build the image with **Docker** or **Podman**:
+Build the images using each plugin's `build.sh`:
 ```bash
-# Using Docker:
-sudo docker build -t gotty-sandbox:latest -f Containerfile .
-
-# Or using Podman:
-sudo podman build -t gotty-sandbox:latest -f Containerfile .
+./plugins/container-sandbox/build.sh
+./plugins/container-kdeneon/build.sh
 ```
 
 > [!TIP]
-> To add extra tools or packages for your users in sandbox mode, edit [`Containerfile`](../Containerfile) and re-run the `docker build` or `podman build` command above. New tabs will immediately use the updated `gotty-sandbox:latest` image.
+> To add a new container environment without rebuilding GoTTY, create a new directory `/usr/local/share/gotty/plugins/container-custom/` with a `plugin.yaml`, build its image, and restart `gotty.service`.
 
 ---
 
@@ -113,8 +110,8 @@ GoTTY matches the identity sent by the reverse proxy against `/etc/passwd` and c
 sudo groupadd -f gotty-host
 ```
 
-### 2. Provision a Sandboxed User (`sandbox` mode only)
-A standard Linux user who is **not** in `gotty-host`, `wheel`, or `sudo` can only launch `sandbox` containers, and only their `/home/<username>` directory is mounted into the container:
+### 2. Provision a Container-Only User
+A standard Linux user who is **not** in `gotty-host`, `wheel`, or `sudo` can only launch enabled container plugins (`sandbox`, `kdeneon`, etc.), and only their `/home/<username>` directory is mounted into the containers:
 ```bash
 # Create user with a home directory and /bin/bash shell, and set their email in the GECOS field:
 sudo useradd -m -s /bin/bash -c "Alice Smith,alice@example.com" alice
@@ -123,8 +120,8 @@ sudo useradd -m -s /bin/bash -c "Alice Smith,alice@example.com" alice
 sudo usermod -c "Alice Smith,alice@example.com" alice
 ```
 
-### 3. Provision a Host-Authorized User (`sandbox` and `host` modes)
-Adding a user to `gotty-host` (or `wheel` / `sudo`) allows them to switch between `sandbox` containers and a direct `host` shell in the UI:
+### 3. Provision a Host-Authorized User (Container Plugins + `host` Mode)
+Adding a user to `gotty-host` (or `wheel` / `sudo`) allows them to switch between container plugins and a direct `host` shell in the UI:
 ```bash
 sudo useradd -m -s /bin/bash -c "Admin User,admin@example.com" adminuser
 sudo usermod -aG gotty-host adminuser
@@ -139,7 +136,7 @@ Create `/etc/systemd/system/gotty.service`:
 ```ini
 [Unit]
 Description=GoTTY Multi-Session Web Terminal
-After=network.target docker.service
+After=network.target podman.service
 
 [Service]
 Type=simple
@@ -149,8 +146,8 @@ ExecStart=/usr/local/bin/gotty \
   --port 8080 \
   --permit-write \
   --proxy-auth \
-  --container-runtime docker \
-  --container-image gotty-sandbox:latest \
+  --container-runtime podman \
+  --plugins-dir /usr/local/share/gotty/plugins \
   /bin/bash
 Restart=always
 RestartSec=3
@@ -158,18 +155,18 @@ RestartSec=3
 [Install]
 WantedBy=multi-user.target
 ```
-*(If using Podman instead of Docker, replace `docker.service` with `podman.service` and `--container-runtime docker` with `--container-runtime podman`.)*
+*(If using Docker instead of Podman, replace `podman.service` with `docker.service` and `--container-runtime podman` with `--container-runtime docker`.)*
 
 ### Binding `--address` When Nginx Proxy Manager Runs in a Container
 - **If NPM runs on the host network (`network_mode: host`)**: Keep `--address 127.0.0.1`.
 - **If NPM runs in a bridged Docker or Podman container**: `127.0.0.1` inside the NPM container refers to the NPM container itself, not the host. Bind GoTTY to both `127.0.0.1` and your host's container bridge IP (for example, `docker0` or `podman0`):
   ```bash
-  # Find your host's container bridge IP (for example 172.17.0.1 on docker0):
+  # Find your host's container bridge IP (for example 172.17.0.1 on docker0 or 10.88.0.1 on podman0):
   ip -4 addr show
   ```
   Then pass both addresses separated by a comma in `ExecStart`:
   ```text
-  --address 127.0.0.1,172.17.0.1
+  --address 127.0.0.1,10.88.0.1
   ```
 
 Enable and start the service:
@@ -214,7 +211,7 @@ Start NPM with `docker compose up -d` and open the admin UI on port `81`.
 2. **Details Tab**:
    - **Domain Names**: `terminal.example.com`
    - **Scheme**: `http`
-   - **Forward Hostname / IP**: `127.0.0.1` (if NPM uses host networking) or the host bridge IP (e.g., `172.17.0.1`)
+   - **Forward Hostname / IP**: `127.0.0.1` (if NPM uses host networking) or the host bridge IP (e.g., `172.17.0.1` / `10.88.0.1`)
    - **Forward Port**: `8080`
    - **Block Common Exploits**: Enabled
    - **Websockets Support**: **Enabled** (Required for terminal streaming)
@@ -238,18 +235,18 @@ Start NPM with `docker compose up -d` and open the admin UI on port `81`.
 
 ## 6. Verifying the Deployment
 
-### 1. Local Header Resolution Test
-Before testing through the browser, you can verify that `gotty` resolves your `/etc/passwd` user on loopback:
+### 1. Local Header & Plugin Registry Test
+Before testing through the browser, verify that `gotty` resolves your `/etc/passwd` user and discovers registered container plugins on loopback:
 ```bash
-# Should return 200 OK with a JSON array of sessions for alice:
-curl -i -H "X-Forwarded-User: alice@example.com" http://127.0.0.1:8080/api/sessions
+# Should return 200 OK with discovered plugins and running status for alice:
+curl -i -H "X-Forwarded-User: alice@example.com" http://127.0.0.1:8080/api/containers
 
 # Should return 403 Forbidden when no header or an unmapped user is sent:
 curl -i http://127.0.0.1:8080/api/sessions
 ```
 
-### 2. Inspect Active Sandbox Containers
-Open `https://terminal.example.com` in your browser, log in through the proxy, and verify that a container was spawned for your session:
+### 2. Inspect Active Singleton Containers
+Open `https://terminal.example.com` in your browser, spawn a `Sandbox Shell` or `KDE Neon Desktop` tab, and verify the persistent singleton container:
 ```bash
 # Docker:
 sudo docker ps --filter "name=gotty-"
@@ -257,7 +254,7 @@ sudo docker ps --filter "name=gotty-"
 # Podman:
 sudo podman ps --filter "name=gotty-"
 ```
-Each sandbox tab runs in a container named `gotty-<username>-<session_uuid>` and is automatically removed (`--rm`) when the tab is closed or reaped.
+Each `(plugin_id, username)` runs as a persistent container named `gotty-<plugin_id>-<username>` (e.g. `gotty-sandbox-alice`, `gotty-kdeneon-alice`) and remains running across tab closes until stopped from the UI dropdown or `POST /api/containers/:id/stop`.
 
 ### 3. View Server Logs
 ```bash

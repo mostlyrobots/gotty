@@ -30,12 +30,14 @@ import (
 
 // Server provides a webtty HTTP endpoint.
 type Server struct {
-	factory        Factory
-	options        *Options
-	clientGoneCh   chan<- string
-	authResolver   *auth.Resolver
-	sessionManager *SessionManager
-	previewManager *PreviewManager
+	factory          Factory
+	options          *Options
+	clientGoneCh     chan<- string
+	authResolver     *auth.Resolver
+	pluginRegistry   *PluginRegistry
+	containerManager *ContainerManager
+	sessionManager   *SessionManager
+	previewManager   *PreviewManager
 
 	upgrader         *websocket.Upgrader
 	indexTemplate    *template.Template
@@ -116,22 +118,24 @@ func New(factory Factory, options *Options) (*Server, error) {
 		HostGroups: hostGroups,
 	}
 
+	pluginRegistry := NewPluginRegistry(options.PluginsDir, options.EnabledPlugins, options.ContainerImage)
+	detectedRuntime := DetectContainerRuntime(options.ContainerRuntime)
+	fallbackHost := strings.TrimSpace(options.ContainerRuntime) == "" && detectedRuntime == ""
+	containerManager := NewContainerManager(options.ContainerRuntime, pluginRegistry, fallbackHost)
+
 	spawner := func(user *auth.UserIdentity, sessionID SessionID, mode string) (Slave, error) {
-		return NewContainerSlave(user, string(sessionID), ContainerOptions{
-			Runtime:      options.ContainerRuntime,
-			DefaultImage: options.ContainerImage,
-			Mode:         mode,
-			FallbackHost: options.ContainerRuntime == "",
-		})
+		return containerManager.SpawnSlave(user, string(sessionID), mode)
 	}
 
 	return &Server{
-		factory:        factory,
-		options:        options,
-		clientGoneCh:   options.ClientGoneCh,
-		authResolver:   resolver,
-		sessionManager: NewSessionManager(spawner),
-		previewManager: NewPreviewManager(),
+		factory:          factory,
+		options:          options,
+		clientGoneCh:     options.ClientGoneCh,
+		authResolver:     resolver,
+		pluginRegistry:   pluginRegistry,
+		containerManager: containerManager,
+		sessionManager:   NewSessionManagerWithRegistry(spawner, pluginRegistry),
+		previewManager:   NewPreviewManager(),
 
 		upgrader: &websocket.Upgrader{
 			ReadBufferSize:  1024,
@@ -148,6 +152,19 @@ func New(factory Factory, options *Options) (*Server, error) {
 // SessionManager returns the server's active SessionManager.
 func (server *Server) SessionManager() *SessionManager {
 	return server.sessionManager
+}
+
+// PluginRegistry returns the server's active PluginRegistry.
+func (server *Server) PluginRegistry() *PluginRegistry {
+	if server.pluginRegistry == nil {
+		return NewPluginRegistryFromSlice(nil, server.options.ContainerImage)
+	}
+	return server.pluginRegistry
+}
+
+// ContainerManager returns the server's active singleton ContainerManager.
+func (server *Server) ContainerManager() *ContainerManager {
+	return server.containerManager
 }
 
 // AuthResolver returns the server's /etc/passwd & /etc/group identity resolver.
@@ -306,12 +323,18 @@ func (server *Server) setupHandlers(ctx context.Context, cancel context.CancelFu
 	siteMux.HandleFunc(pathPrefix+"config.js", server.handleConfig)
 	siteMux.HandleFunc(pathPrefix+"themes.js", server.handleThemes)
 
-	// Session management, file transfer, user config & preview REST endpoints
+	// Session management, container plugins, file transfer, user config & preview REST endpoints
 	apiSessionsPath := pathPrefix + "api/sessions"
 	apiSessionsSubPath := pathPrefix + "api/sessions/"
 	siteMux.HandleFunc(apiSessionsPath, server.handleAPISessions)
 	siteMux.HandleFunc(apiSessionsSubPath, func(w http.ResponseWriter, r *http.Request) {
 		server.handleAPISessionByID(w, r, apiSessionsSubPath)
+	})
+	apiContainersPath := pathPrefix + "api/containers"
+	apiContainersSubPath := pathPrefix + "api/containers/"
+	siteMux.HandleFunc(apiContainersPath, server.handleAPIContainers)
+	siteMux.HandleFunc(apiContainersSubPath, func(w http.ResponseWriter, r *http.Request) {
+		server.handleAPIContainerByID(w, r, apiContainersSubPath)
 	})
 	siteMux.HandleFunc(pathPrefix+"api/user/config", server.handleAPIUserConfig)
 	siteMux.HandleFunc(pathPrefix+"api/preview", server.handleAPIPreview)

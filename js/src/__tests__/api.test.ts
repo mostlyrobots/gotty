@@ -2,15 +2,21 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import {
     DEFAULT_PREVIEW_ENDPOINTS,
     DEFAULT_USER_CONFIG,
+    FALLBACK_CONTAINER_PLUGINS,
     TERMINAL_THEMES,
     createSession,
     deleteSession,
+    fetchContainers,
     fetchPreviewState,
     configurePreviewTarget,
     fetchSessions,
     fetchUserConfig,
+    restartContainer,
     saveUserConfig,
+    stopContainer,
     uploadFileToSession,
+    type ContainersResponse,
+    type UserConfig,
 } from "../api";
 
 describe("Session & User Config REST API client", () => {
@@ -144,5 +150,94 @@ describe("Session & User Config REST API client", () => {
         const updated = await configurePreviewTarget("192.168.1.50", 3000, "http");
         expect(updated.target_host).toBe("192.168.1.50");
         expect(updated.target_port).toBe(3000);
+    });
+
+    it("supports arbitrary plugin IDs in UserConfig.session.default_mode (default 'sandbox')", () => {
+        expect(DEFAULT_USER_CONFIG.session.default_mode).toBe("sandbox");
+        expect(FALLBACK_CONTAINER_PLUGINS).toEqual([
+            {
+                id: "sandbox",
+                name: "Sandbox Shell",
+                description: "Lightweight Ubuntu CLI container",
+                icon: "box",
+                running: false,
+            },
+        ]);
+
+        const customCfg: UserConfig = structuredClone(DEFAULT_USER_CONFIG);
+        customCfg.session.default_mode = "kdeneon";
+        expect(customCfg.session.default_mode).toBe("kdeneon");
+    });
+
+    it("fetches container plugins via GET ./api/containers", async () => {
+        const mockPayload: ContainersResponse = {
+            is_host_access: true,
+            plugins: [
+                {
+                    id: "sandbox",
+                    name: "Sandbox Shell",
+                    description: "Lightweight Ubuntu CLI container",
+                    icon: "box",
+                    running: true,
+                },
+                {
+                    id: "kdeneon",
+                    name: "KDE Neon Desktop",
+                    description: "Plasma 6 Wayland + Webshine Gateway",
+                    icon: "monitor",
+                    running: false,
+                },
+            ],
+        };
+        globalThis.fetch = vi.fn().mockResolvedValue({
+            ok: true,
+            json: async () => mockPayload,
+        } as any);
+
+        const res = await fetchContainers();
+        expect(res).toEqual(mockPayload);
+        expect(globalThis.fetch).toHaveBeenCalledWith(
+            "./api/containers",
+            expect.objectContaining({ credentials: "same-origin" })
+        );
+    });
+
+    it("stops a container via POST ./api/containers/:id/stop", async () => {
+        globalThis.fetch = vi.fn().mockResolvedValue({
+            ok: true,
+            json: async () => ({ status: "stopped", closed_sessions: 2 }),
+        } as any);
+
+        const res = await stopContainer("kdeneon");
+        expect(res).toEqual({ status: "stopped", closed_sessions: 2 });
+        expect(globalThis.fetch).toHaveBeenCalledWith(
+            "./api/containers/kdeneon/stop",
+            expect.objectContaining({ method: "POST", credentials: "same-origin" })
+        );
+    });
+
+    it("restarts a container via POST ./api/containers/:id/restart and returns SessionTab", async () => {
+        globalThis.fetch = vi.fn().mockResolvedValue({
+            ok: true,
+            json: async () => ({
+                id: "sess-restart-1",
+                session_id: "sess-restart-1",
+                name: "Session 1",
+                username: "lcoady",
+                mode: "kdeneon",
+                is_host_access: true,
+                created_at: "2026-12-04T01:30:00Z",
+            }),
+        } as any);
+
+        const tab = await restartContainer("kdeneon");
+        expect(tab.id).toBe("sess-restart-1");
+        expect(tab.mode).toBe("kdeneon");
+        expect(tab.username).toBe("lcoady");
+        expect(tab.is_host_access).toBe(true);
+        expect(globalThis.fetch).toHaveBeenCalledWith(
+            "./api/containers/kdeneon/restart",
+            expect.objectContaining({ method: "POST", credentials: "same-origin" })
+        );
     });
 });

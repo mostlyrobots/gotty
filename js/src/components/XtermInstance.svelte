@@ -70,12 +70,18 @@
   onMount(() => {
     if (!containerEl) return;
 
+    let disposed = false;
     const initialPrefs =
       typeof gotty_preferences !== "undefined" ? gotty_preferences : {};
     const term = new GoTTYXterm(containerEl, initialPrefs);
     xtermInstance = term;
 
     applyConfigToTerm(term, userConfig);
+    document.fonts?.ready?.then(() => {
+      if (!disposed) {
+        term.fit();
+      }
+    }).catch(() => {});
 
     if (typeof gotty_mobile_keys !== "undefined" && gotty_mobile_keys) {
       initMobileKeys(term, true);
@@ -168,6 +174,7 @@
     closeWebTTY = wt.open();
 
     return () => {
+      disposed = true;
       if (copyToastTimer) clearTimeout(copyToastTimer);
       selectionDisposable.dispose();
       if (closeWebTTY) closeWebTTY();

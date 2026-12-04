@@ -25,6 +25,16 @@ import (
 
 const previewTargetCookie = "gotty_preview_target"
 
+func hasPreviewCookieOrReferer(r *http.Request) bool {
+	if isFromPreviewReferer(r) {
+		return true
+	}
+	if c, err := r.Cookie(previewTargetCookie); err == nil && c.Value != "" {
+		return true
+	}
+	return false
+}
+
 // PreviewEndpoint describes a selectable local IP/hostname on the remote system.
 type PreviewEndpoint struct {
 	Host  string `json:"host"`
@@ -603,16 +613,17 @@ func (server *Server) handleAPIPreview(w http.ResponseWriter, r *http.Request) {
 // resolvePreviewContainerPID returns the container PID to dial inside when previewing a target.
 // For sandboxed users (!user.IsHostAccess), host loopback is never exposed when container runtime
 // or a container session is present.
-func (server *Server) resolvePreviewContainerPID(user *auth.UserIdentity, host string, port int) (int, error) {
+func (server *Server) resolvePreviewContainerPID(user *auth.UserIdentity, host string, port int, preferredSessionID SessionID) (int, error) {
 	if user == nil || server.sessionManager == nil {
 		return 0, nil
 	}
-	pid, hasContainer := server.sessionManager.ResolveSandboxContainerPID(user.Username)
+	pid, hasContainer := server.sessionManager.ResolveSandboxContainerPIDForSession(user.Username, preferredSessionID)
 	if !user.IsHostAccess {
 		if pid > 0 {
 			return pid, nil
 		}
-		if hasContainer || server.options.ContainerRuntime != "" {
+		runtimeConfigured := server.options.ContainerRuntime != "" || (server.containerManager != nil && server.containerManager.Runtime() != "")
+		if hasContainer || runtimeConfigured {
 			return 0, fmt.Errorf("no active sandbox container found for user %s", user.Username)
 		}
 		return 0, nil
@@ -703,7 +714,8 @@ func (server *Server) handlePreviewProxy(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
-	containerPID, err := server.resolvePreviewContainerPID(user, host, port)
+	preferredSessionID := SessionID(strings.TrimSpace(r.URL.Query().Get("session_id")))
+	containerPID, err := server.resolvePreviewContainerPID(user, host, port, preferredSessionID)
 	if err != nil {
 		http.Error(w, "502 Bad Gateway: "+err.Error(), http.StatusBadGateway)
 		return
@@ -761,7 +773,7 @@ func (server *Server) tryPreviewFallback(w http.ResponseWriter, r *http.Request,
 							http.Error(w, "403 Forbidden: preview host is not permitted for your privilege level", http.StatusForbidden)
 							return true
 						}
-						containerPID, err := server.resolvePreviewContainerPID(user, h, p)
+						containerPID, err := server.resolvePreviewContainerPID(user, h, p, SessionID(strings.TrimSpace(u.Query().Get("session_id"))))
 						if err != nil {
 							http.Error(w, "502 Bad Gateway: "+err.Error(), http.StatusBadGateway)
 							return true
@@ -785,7 +797,7 @@ func (server *Server) tryPreviewFallback(w http.ResponseWriter, r *http.Request,
 					http.Error(w, "403 Forbidden: preview host is not permitted for your privilege level", http.StatusForbidden)
 					return true
 				}
-				containerPID, err := server.resolvePreviewContainerPID(user, host, port)
+				containerPID, err := server.resolvePreviewContainerPID(user, host, port, SessionID(strings.TrimSpace(r.URL.Query().Get("session_id"))))
 				if err != nil {
 					http.Error(w, "502 Bad Gateway: "+err.Error(), http.StatusBadGateway)
 					return true

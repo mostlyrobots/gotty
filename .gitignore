@@ -5,3 +5,6 @@ js/dist
 js/node_modules/*
 js/test-results
 js/playwright-report
+plugins/*/godl
+plugins/container-kdeneon/webshine_host_agent
+plugins/container-kdeneon/version.txt

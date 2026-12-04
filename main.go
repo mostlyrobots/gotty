@@ -13,7 +13,6 @@ import (
 	cli "github.com/urfave/cli/v2"
 
 	"github.com/sorenisanerd/gotty/backend/localcommand"
-	"github.com/sorenisanerd/gotty/pkg/homedir"
 	"github.com/sorenisanerd/gotty/server"
 	"github.com/sorenisanerd/gotty/utils"
 )
@@ -57,8 +56,7 @@ func main() {
 		}
 
 		configFile := c.String("config")
-		_, err := os.Stat(homedir.Expand(configFile))
-		if configFile != "~/.gotty" || !os.IsNotExist(err) {
+		if utils.ShouldLoadConfigFile(configFile, c.IsSet("config")) {
 			if err := utils.ApplyConfigFile(configFile, appOptions, backendOptions); err != nil {
 				exit(err, 2)
 			}

@@ -1,0 +1,18 @@
+# plugins/container-sandbox/plugin.yaml
+id: "sandbox"
+name: "Sandbox Shell"
+description: "Lightweight Ubuntu CLI container"
+icon: "box"
+order: 10
+enabled: true
+image: "gotty-sandbox:latest"
+shell: "/bin/bash"
+resources:
+  memory: "2g"
+  cpus: "2"
+  pids_limit: 512
+  shm_size: "256m"
+devices: []
+mounts:
+  - "/usr/local/bin/godl:/usr/local/bin/godl:ro"
+env: {}

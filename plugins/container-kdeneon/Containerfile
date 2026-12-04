@@ -1,0 +1,219 @@
+# GoTTY - KDE Neon Plasma 6 Wayland + Webshine Desktop Container (container-kdeneon plugin)
+# Persistent singleton container per user providing headless KWin Wayland + Webshine Host Agent
+
+FROM invent-registry.kde.org/neon/docker-images/plasma:user
+
+USER root
+
+LABEL org.opencontainers.image.title="gotty-kdeneon" \
+      org.opencontainers.image.description="GoTTY KDE Neon Plasma 6 Wayland + Webshine Desktop"
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV LANG=C.UTF-8
+ENV LC_ALL=C.UTF-8
+ENV DISPLAY=""
+
+# Install essential CLI tools + Wayland, PipeWire, VA-API, and optional libei packages
+RUN apt-get update && \
+    EXTRA_PKGS="" && \
+    for pkg in libei1 libeis1 intel-media-va-driver; do \
+        if apt-cache show "$pkg" >/dev/null 2>&1; then \
+            EXTRA_PKGS="$EXTRA_PKGS $pkg"; \
+        fi; \
+    done && \
+    apt-get install -y --no-install-recommends \
+        bash-completion \
+        ca-certificates \
+        curl \
+        dbus \
+        dbus-x11 \
+        file \
+        git \
+        htop \
+        iproute2 \
+        jq \
+        less \
+        mesa-va-drivers \
+        nano \
+        pipewire \
+        pipewire-pulse \
+        procps \
+        psmisc \
+        python3 \
+        sudo \
+        tar \
+        unzip \
+        vim-tiny \
+        wget \
+        wireplumber \
+        wl-clipboard \
+        xdg-desktop-portal \
+        xdg-desktop-portal-kde \
+        xz-utils \
+        $EXTRA_PKGS \
+    && rm -rf /var/lib/apt/lists/*
+
+# Remove default neon / ubuntu UID 1000 user collision so dynamic host UIDs map cleanly
+RUN touch /var/mail/neon 2>/dev/null || true && \
+    userdel -r neon 2>/dev/null || true && \
+    userdel -r ubuntu 2>/dev/null || true
+
+# Allow world-writable /etc/passwd & /etc/group for arbitrary container UIDs
+RUN chmod 666 /etc/passwd /etc/group
+
+# Allow passwordless sudo for all users inside the container sandbox
+RUN echo "ALL ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/nopasswd && \
+    echo "Defaults !authenticate" >> /etc/sudoers.d/nopasswd && \
+    chmod 0440 /etc/sudoers.d/nopasswd
+
+# Configure PAM for sudo so dynamic accounts validate cleanly
+RUN printf "#%%PAM-1.0\nauth sufficient pam_permit.so\naccount sufficient pam_permit.so\nsession sufficient pam_permit.so\n" > /etc/pam.d/sudo
+
+# Create modular SysV-style singleton container entrypoint (/usr/local/bin/gotty-entrypoint.sh)
+# Boots /usr/local/bin/gotty-init-* once, writes /tmp/gotty-session.env, and execs `sleep infinity`.
+RUN cat <<'EOF' > /usr/local/bin/gotty-entrypoint.sh && chmod 0755 /usr/local/bin/gotty-entrypoint.sh
+#!/usr/bin/env bash
+set -u
+
+UID_NUM="$(id -u)"
+GID_NUM="$(id -g)"
+USER_NAME="${USER:-${GOTTY_USER:-$(id -un 2>/dev/null || echo user)}}"
+HOME_DIR="${HOME:-/home/${USER_NAME}}"
+
+if ! id -un >/dev/null 2>&1; then
+    echo "${USER_NAME}:x:${UID_NUM}:${GID_NUM}:${USER_NAME}:${HOME_DIR}:/bin/bash" >> /etc/passwd 2>/dev/null || true
+fi
+if ! id -gn >/dev/null 2>&1; then
+    echo "${USER_NAME}:x:${GID_NUM}:" >> /etc/group 2>/dev/null || true
+fi
+
+export USER="${USER_NAME}"
+export LOGNAME="${USER_NAME}"
+export HOME="${HOME_DIR}"
+export XDG_RUNTIME_DIR="/tmp/xdg-runtime-${UID_NUM}"
+mkdir -p -m 0700 "${XDG_RUNTIME_DIR}" 2>/dev/null || true
+
+SESSION_ENV_FILE="/tmp/gotty-session.env"
+INIT_LOCK_FILE="/tmp/.gotty-init.lock"
+INIT_DONE_FILE="/tmp/.gotty-init.done"
+
+persist_session_env() {
+    local tmp_env="/tmp/.gotty-session.env.$$"
+    : > "${tmp_env}"
+    chmod 0600 "${tmp_env}" 2>/dev/null || true
+    for var in XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SESSION_DESKTOP KDE_FULL_SESSION KDE_SESSION_VERSION QT_QPA_PLATFORM GDK_BACKEND NO_AT_BRIDGE; do
+        val="${!var-}"
+        if [ -n "${val}" ]; then
+            printf 'export %s=%q\n' "${var}" "${val}" >> "${tmp_env}"
+        fi
+    done
+    mv -f "${tmp_env}" "${SESSION_ENV_FILE}" 2>/dev/null || true
+}
+
+# Run /usr/local/bin/gotty-init-* scripts in lexical order once per container boot
+(
+    exec 9>"${INIT_LOCK_FILE}"
+    if flock -n 9 && [ ! -f "${INIT_DONE_FILE}" ]; then
+        persist_session_env
+        for script in /usr/local/bin/gotty-init-*; do
+            if [ -f "${script}" ] && [ -x "${script}" ]; then
+                # Source each init script so exported variables persist to subsequent stages
+                # shellcheck disable=SC1090
+                . "${script}" >>"/tmp/$(basename "${script}").log" 2>&1 </dev/null || true
+                persist_session_env
+            fi
+        done
+        touch "${INIT_DONE_FILE}"
+    fi
+)
+
+if [ -r "${SESSION_ENV_FILE}" ]; then
+    # shellcheck disable=SC1090
+    . "${SESSION_ENV_FILE}"
+fi
+
+if [ "$#" -eq 0 ]; then
+    set -- sleep infinity
+fi
+
+exec "$@"
+EOF
+
+# Configure /etc/profile.d/gotty-session.sh and /etc/bash.bashrc so every `podman exec -it ... /bin/bash -l`
+# or interactive shell ensures dynamic UID/GID, sources /tmp/gotty-session.env, and sets user@kdeneon:\w$ prompt.
+RUN cat <<'EOF' > /etc/profile.d/gotty-session.sh && chmod 0644 /etc/profile.d/gotty-session.sh
+# GoTTY session environment & dynamic account bootstrap for `exec` shells
+if ! id -un >/dev/null 2>&1; then
+    _gotty_user="${USER:-${GOTTY_USER:-${LOGNAME:-user}}}"
+    _gotty_home="${HOME:-/home/${_gotty_user}}"
+    echo "${_gotty_user}:x:$(id -u):$(id -g):${_gotty_user}:${_gotty_home}:/bin/bash" >> /etc/passwd 2>/dev/null || true
+    unset _gotty_user _gotty_home
+fi
+if ! id -gn >/dev/null 2>&1; then
+    _gotty_user="${USER:-${GOTTY_USER:-${LOGNAME:-$(id -un 2>/dev/null || echo user)}}}"
+    echo "${_gotty_user}:x:$(id -g):" >> /etc/group 2>/dev/null || true
+    unset _gotty_user
+fi
+
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/xdg-runtime-$(id -u)}"
+[ -d "${XDG_RUNTIME_DIR}" ] || mkdir -p -m 0700 "${XDG_RUNTIME_DIR}" 2>/dev/null || true
+
+if [ -r /tmp/gotty-session.env ]; then
+    # shellcheck disable=SC1091
+    . /tmp/gotty-session.env
+fi
+
+if [ -n "${BASH_VERSION-}" ]; then
+    case "$-" in
+        *i*)
+            export PS1='\[\033[01;32m\]\u@kdeneon\[\033[00m\]:\[\033[01;34m\]\w\[\033[00m\]\$ '
+            if [ ! -f /tmp/.gotty-init.done ]; then
+                _gotty_sync_session_env() {
+                    [ -r /tmp/gotty-session.env ] && . /tmp/gotty-session.env
+                    if [ -f /tmp/.gotty-init.done ]; then
+                        PROMPT_COMMAND="${PROMPT_COMMAND//_gotty_sync_session_env;/}"
+                        PROMPT_COMMAND="${PROMPT_COMMAND//_gotty_sync_session_env/}"
+                    fi
+                }
+                case "${PROMPT_COMMAND-}" in
+                    *_gotty_sync_session_env*) ;;
+                    "") PROMPT_COMMAND="_gotty_sync_session_env" ;;
+                    *) PROMPT_COMMAND="_gotty_sync_session_env;${PROMPT_COMMAND}" ;;
+                esac
+            fi
+            ;;
+    esac
+fi
+EOF
+
+RUN printf '\n# GoTTY dynamic session bootstrap\n[ -r /etc/profile.d/gotty-session.sh ] && . /etc/profile.d/gotty-session.sh\n' >> /etc/bash.bashrc && \
+    ln -sf /etc/bash.bashrc /etc/bashrc
+
+# Wrap /usr/bin/kwin_wayland in /usr/local/bin/kwin_wayland so startplasma-wayland /
+# kwin_wayland_wrapper launches headless virtual KWin (--virtual) with rootless XWayland
+# instead of spawning a second KMS kwin_wayland that crash-loops before plasmashell starts.
+RUN cat <<'EOF' > /usr/local/bin/kwin_wayland && chmod 0755 /usr/local/bin/kwin_wayland
+#!/bin/sh
+case " $* " in
+    *" --help "*|*" -h "*|*" --version "*|*" -v "*|*" --virtual "*)
+        exec /usr/bin/kwin_wayland "$@"
+        ;;
+esac
+exec /usr/bin/kwin_wayland --virtual --width 1920 --height 1080 --no-lockscreen "$@"
+EOF
+
+# Install init stages, Webshine Host Agent, version metadata, and godl helper
+COPY bin/gotty-init-10-dbus-pipewire /usr/local/bin/gotty-init-10-dbus-pipewire
+COPY bin/gotty-init-20-plasma-wayland /usr/local/bin/gotty-init-20-plasma-wayland
+COPY bin/gotty-init-30-webshine /usr/local/bin/gotty-init-30-webshine
+COPY webshine_host_agent /usr/local/bin/webshine_host_agent
+COPY version.txt /usr/local/Resources/version.txt
+COPY godl /usr/local/bin/godl
+
+RUN mkdir -p /usr/local/Resources && \
+    chmod 0755 /usr/local/bin/gotty-init-* /usr/local/bin/webshine_host_agent /usr/local/bin/godl /usr/local/Resources && \
+    chmod 0644 /usr/local/Resources/version.txt
+
+WORKDIR /root
+ENTRYPOINT ["/usr/local/bin/gotty-entrypoint.sh"]
+CMD ["sleep", "infinity"]

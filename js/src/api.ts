@@ -1,13 +1,37 @@
 export interface SessionTab {
     id: string;
+    session_id?: string;
     name: string;
     username?: string;
-    mode?: "sandbox" | "host" | string;
+    mode?: string;
     is_host_access?: boolean;
     attached_clients?: number;
     created_at?: string;
     connected?: boolean;
 }
+
+export interface ContainerPluginStatus {
+    id: string;
+    name: string;
+    description: string;
+    icon: string;
+    running: boolean;
+}
+
+export interface ContainersResponse {
+    is_host_access: boolean;
+    plugins: ContainerPluginStatus[];
+}
+
+export const FALLBACK_CONTAINER_PLUGINS: ContainerPluginStatus[] = [
+    {
+        id: "sandbox",
+        name: "Sandbox Shell",
+        description: "Lightweight Ubuntu CLI container",
+        icon: "box",
+        running: false,
+    },
+];
 
 export interface UserConfig {
     version: string;
@@ -20,7 +44,7 @@ export interface UserConfig {
     };
     session: {
         reap_timeout: "never" | "1h" | "2h" | "8h" | "24h";
-        default_mode?: "sandbox" | "host";
+        default_mode?: string;
     };
     keybindings: {
         copy_on_select: boolean;
@@ -218,6 +242,51 @@ export async function renameSession(id: string, name: string): Promise<void> {
     if (!res.ok) {
         throw new Error(`HTTP ${res.status}`);
     }
+}
+
+export async function fetchContainers(): Promise<ContainersResponse> {
+    const res = await fetch("./api/containers", { credentials: "same-origin" });
+    if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+    }
+    const data = await res.json();
+    return {
+        is_host_access: Boolean(data.is_host_access),
+        plugins: Array.isArray(data.plugins) ? data.plugins : [],
+    };
+}
+
+export async function stopContainer(id: string): Promise<{ status: string; closed_sessions: number }> {
+    const res = await fetch(`./api/containers/${encodeURIComponent(id)}/stop`, {
+        method: "POST",
+        credentials: "same-origin",
+    });
+    if (!res.ok) {
+        const msg = typeof res.text === "function" ? await res.text() : "";
+        throw new Error(msg || `HTTP ${res.status}`);
+    }
+    return res.json();
+}
+
+export async function restartContainer(id: string): Promise<SessionTab> {
+    const res = await fetch(`./api/containers/${encodeURIComponent(id)}/restart`, {
+        method: "POST",
+        credentials: "same-origin",
+    });
+    if (!res.ok) {
+        const msg = typeof res.text === "function" ? await res.text() : "";
+        throw new Error(msg || `HTTP ${res.status}`);
+    }
+    const data = await res.json();
+    return {
+        id: data.session_id || data.id,
+        ...(data.session_id ? { session_id: data.session_id } : {}),
+        name: data.name || "Terminal",
+        username: data.username,
+        mode: data.mode || id,
+        is_host_access: data.is_host_access,
+        created_at: data.created_at,
+    };
 }
 
 export async function uploadFileToSession(id: string, file: File): Promise<{ status: string; path: string }> {
