@@ -1,0 +1,11 @@
+{
+  "commit-gate": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 ./hooks/commit_stop_gate.py",
+        "timeout": 15
+      }
+    ]
+  }
+}
