@@ -16,11 +16,16 @@ ENV DISPLAY=""
 # Install essential CLI tools + Wayland, PipeWire, VA-API, and optional libei packages
 RUN apt-get update && \
     EXTRA_PKGS="" && \
-    for pkg in libei1 libeis1 intel-media-va-driver; do \
+    for pkg in libei1 libeis1 i965-va-driver-shaders; do \
         if apt-cache show "$pkg" >/dev/null 2>&1; then \
             EXTRA_PKGS="$EXTRA_PKGS $pkg"; \
         fi; \
     done && \
+    if apt-cache show intel-media-va-driver-non-free >/dev/null 2>&1; then \
+        EXTRA_PKGS="$EXTRA_PKGS intel-media-va-driver-non-free"; \
+    elif apt-cache show intel-media-va-driver >/dev/null 2>&1; then \
+        EXTRA_PKGS="$EXTRA_PKGS intel-media-va-driver"; \
+    fi && \
     apt-get install -y --no-install-recommends \
         bash-completion \
         ca-certificates \
