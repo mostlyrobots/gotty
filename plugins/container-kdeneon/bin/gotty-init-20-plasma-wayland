@@ -18,6 +18,12 @@ export GDK_BACKEND="wayland,x11"
 # 1. Ensure DRI GPU render/card nodes are accessible for VA-API / EGL inside the container
 sudo chmod 0666 /dev/dri/card* /dev/dri/render* 2>/dev/null || true
 
+# Disable KDE display dimming/DPMS turn-off in headless container configs if PowerDevil runs manually
+mkdir -p "${HOME}/.config" 2>/dev/null || true
+if [ ! -f "${HOME}/.config/powerdevilrc" ] || ! grep -q '^TurnOffDisplayWhenIdle=' "${HOME}/.config/powerdevilrc" 2>/dev/null; then
+    printf '[AC][Display]\nDimDisplayWhenIdle=false\nTurnOffDisplayWhenIdle=false\n' >> "${HOME}/.config/powerdevilrc" 2>/dev/null || true
+fi
+
 # 2. Launch headless KDE Plasma 6 Wayland session (uses /usr/local/bin/kwin_wayland --virtual wrapper
 #    so startplasma-wayland -> kwin_wayland_wrapper --xwayland starts one virtual compositor + plasmashell)
 if ! pgrep -u "${UID_NUM}" -x kwin_wayland >/dev/null 2>&1; then
@@ -78,6 +84,10 @@ if command -v plasmashell >/dev/null 2>&1; then
     if ! pgrep -u "${UID_NUM}" -x plasmashell >/dev/null 2>&1 && [ -n "${WAYLAND_DISPLAY:-}" ]; then
         nohup plasmashell >/tmp/plasmashell.log 2>&1 </dev/null 9>&- &
     fi
+fi
+
+if command -v kscreen-doctor >/dev/null 2>&1; then
+    kscreen-doctor --dpms on >/dev/null 2>&1 || true
 fi
 
 # Seed unattended KDE RemoteDesktop permission and actively D-Bus-activate xdg-desktop-portal + xdg-desktop-portal-kde

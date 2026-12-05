@@ -63,6 +63,11 @@ RUN touch /var/mail/neon 2>/dev/null || true && \
     userdel -r neon 2>/dev/null || true && \
     userdel -r ubuntu 2>/dev/null || true
 
+# Disable PowerDevil in headless virtual Wayland containers so Virtual-0 never enters DPMS off
+RUN rm -f /etc/xdg/autostart/powerdevil.desktop /etc/xdg/autostart/org.kde.powerdevil.desktop && \
+    mkdir -p /etc/systemd/user && \
+    ln -sf /dev/null /etc/systemd/user/plasma-powerdevil.service
+
 # Allow world-writable /etc/passwd & /etc/group for arbitrary container UIDs
 RUN chmod 666 /etc/passwd /etc/group
 
